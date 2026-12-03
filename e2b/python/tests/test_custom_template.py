@@ -24,6 +24,7 @@ from openkruise_agents import template as module
 from openkruise_agents.models import (
     UNSET,
     BusinessProcessOptions,
+    CheckpointStrategy,
     Container,
     PauseStrategy,
     PodSpec,
@@ -227,6 +228,9 @@ def test_full_podspec_pvc_and_sandbox_policy_are_flattened():
             )
         ],
         persistent_contents=["filesystem"],
+        checkpoint=CheckpointStrategy(
+            enable=True, storage_location="acr://registry.example/microsandbox/repo"
+        ),
         runtimes=[RuntimeConfig("agent-runtime")],
         pause_strategy=PauseStrategy(type="Stop"),
     ).to_dict()
@@ -234,9 +238,48 @@ def test_full_podspec_pvc_and_sandbox_policy_are_flattened():
     assert spec["nodeSelector"] == {"role": "worker"}
     assert spec["containers"][0]["resources"]["limits"] == {"cpu": "1"}
     assert spec["volumeClaimTemplates"][0]["metadata"] == {"name": "data"}
+    assert spec["checkpoint"] == {
+        "enable": True,
+        "storageLocation": "acr://registry.example/microsandbox/repo",
+    }
+    assert spec["persistentContents"] == ["filesystem"]
+    assert spec["runtimes"] == [{"name": "agent-runtime"}]
     assert spec["pauseStrategy"] == {"type": "Stop"}
     with pytest.raises(ValueError):
         SandboxTemplateSpec(pod_spec=PodSpec(containers=[]), containers=[])
+
+
+@pytest.mark.parametrize(
+    "checkpoint,expected",
+    [
+        (UNSET, "omitted"),
+        (CheckpointStrategy(), {}),
+        (CheckpointStrategy(enable=False), {"enable": False}),
+        (
+            CheckpointStrategy(storage_location="acr://r/repo"),
+            {"storageLocation": "acr://r/repo"},
+        ),
+        (
+            CheckpointStrategy(enable=True, storage_location="acr://r/repo"),
+            {"enable": True, "storageLocation": "acr://r/repo"},
+        ),
+    ],
+)
+def test_spec_checkpoint_wire_shape(mock_transport, checkpoint, expected):
+    requests, responder = mock_transport
+    responder[0] = lambda _request: httpx.Response(201, json=summary())
+    spec = SandboxTemplateSpec(
+        containers=[Container(name="main", image="python@sha256:abc")],
+        checkpoint=checkpoint,
+    )
+    assert ("checkpoint" in spec.to_dict()) == (expected != "omitted")
+    Template.build(name="demo", spec=spec)
+    body = json.loads(requests[0].content)
+    assert "options" not in body
+    if expected == "omitted":
+        assert "checkpoint" not in body["spec"]
+    else:
+        assert body["spec"]["checkpoint"] == expected
 
 
 @pytest.mark.parametrize(

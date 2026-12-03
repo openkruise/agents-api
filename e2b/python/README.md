@@ -249,8 +249,20 @@ path. Backend Service/TLS rollout and live acceptance belong to P8.
 
 - `SandboxTemplateSpec` accepts the complete native `kubernetes.client.V1PodSpec`
   via `pod_spec`, or `containers` plus native PodSpec keyword fields. Sandbox
-  policy covers runtimes, PVC templates, persistence and pause strategy. The
-  HTTP spec is flat.
+  policy covers runtimes, PVC templates, persistence, the snapshot strategy and
+  pause strategy. The HTTP spec is flat.
+- `CheckpointStrategy` is the spec-level snapshot strategy (`enable`,
+  `storage_location`), sent as `spec.checkpoint`; `enable` defaults to enabled
+  when omitted, so filling only `storage_location` turns the snapshot on. The
+  Substrate backend turns it into the template's golden snapshot;
+  `storage_location` is the base URI of the artifact store and must be
+  `acr://<registry>/<repository>` for a microsandbox workload, otherwise the
+  backend's deployment default applies. It is distinct from the Kubernetes-only
+  build option of the same name.
+- A key bound to the Substrate backend must build with digest-pinned images
+  (`image@sha256:...`), containers whose `requests` mirror `limits`, and no
+  init or ephemeral containers; `runtimes` and `pause_strategy` are not carried
+  over. The backend rejects the rest with 400.
 - `TemplateBuildOptions` carries the Kubernetes-backend build options:
   `checkpoint`, `imageCache`, `businessProcess` and `runCommands`, where a
   `RunCommand` is a shell string or an ordered list plus an optional `user`.

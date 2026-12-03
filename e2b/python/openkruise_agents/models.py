@@ -117,6 +117,22 @@ class BusinessProcessOptions(_Model):
 
 
 @dataclass
+class CheckpointStrategy(_Model):
+    """Snapshot settings carried on the spec itself.
+
+    enable defaults to enabled when omitted (send ``enable=False`` to skip
+    artifact capture); storage_location is the backend-defined base URI the
+    artifact is stored under, and an omitted or empty value selects the
+    backend's deployment default. On the Substrate backend this configures
+    the golden snapshot, and a microsandbox workload needs an
+    ``acr://<registry>/<repository>`` location.
+    """
+
+    enable: Omittable[bool] = UNSET
+    storage_location: Omittable[str] = UNSET
+
+
+@dataclass
 class TemplateBuildOptions(_Model):
     """Build options of the Kubernetes backend, which refuses every field for
     another backend.
@@ -131,8 +147,9 @@ class TemplateBuildOptions(_Model):
 class SandboxTemplateSpec(_Model):
     """Flat PodSpec plus Sandbox policy. Pass a complete native pod_spec or
     containers and native PodSpec keyword fields (node_selector, volumes, etc.).
-    Build options travel in the request's options; backend and outer metadata
-    are not part of the spec.
+    checkpoint is the spec-level snapshot strategy and is distinct from the
+    Kubernetes-only build option of the same name. Build options travel in the
+    request's options; backend and outer metadata are not part of the spec.
     """
 
     def __init__(
@@ -142,6 +159,7 @@ class SandboxTemplateSpec(_Model):
         containers: Optional[List[k8s.V1Container]] = None,
         volume_claim_templates: Omittable[List[VolumeClaimTemplate]] = UNSET,
         persistent_contents: Omittable[List[str]] = UNSET,
+        checkpoint: Omittable[CheckpointStrategy] = UNSET,
         runtimes: Omittable[List[RuntimeConfig]] = UNSET,
         pause_strategy: Omittable[PauseStrategy] = UNSET,
         **pod_fields: Any,
@@ -159,6 +177,7 @@ class SandboxTemplateSpec(_Model):
         self._policy = {
             "volumeClaimTemplates": volume_claim_templates,
             "persistentContents": persistent_contents,
+            "checkpoint": checkpoint,
             "runtimes": runtimes,
             "pauseStrategy": pause_strategy,
         }
