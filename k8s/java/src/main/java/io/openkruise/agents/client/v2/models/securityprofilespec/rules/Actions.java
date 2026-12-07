@@ -126,14 +126,18 @@ public class Actions implements io.fabric8.kubernetes.api.model.KubernetesResour
     }
 
     /**
-     * Proxy selects an unauthenticated upstream proxy for normal HTTP/HTTPS
-     * requests. The first executed Proxy wins without terminating evaluation;
+     * Proxy alone selects an unauthenticated upstream proxy for HTTP/HTTPS
+     * requests. HTTPS origins require gateway TLS termination before HTTP
+     * inspection. The first executed Proxy wins without terminating evaluation;
      * later denials still prevent forwarding. If none executes, existing
      * forwarding and security semantics apply. Explicit client proxy requests,
      * client CONNECT tunnels, and Sandbox inline rules are not supported.
+     * With explicit TLS Passthrough, Proxy instead selects a connection-level
+     * HTTP/HTTPS CONNECT tunnel to the origin, carrying client TLS unchanged.
+     * HTTP, body, and MCP inspection or modification are unavailable in this mode.
      */
     @com.fasterxml.jackson.annotation.JsonProperty("proxy")
-    @com.fasterxml.jackson.annotation.JsonPropertyDescription("Proxy selects an unauthenticated upstream proxy for normal HTTP/HTTPS\nrequests. The first executed Proxy wins without terminating evaluation;\nlater denials still prevent forwarding. If none executes, existing\nforwarding and security semantics apply. Explicit client proxy requests,\nclient CONNECT tunnels, and Sandbox inline rules are not supported.")
+    @com.fasterxml.jackson.annotation.JsonPropertyDescription("Proxy alone selects an unauthenticated upstream proxy for HTTP/HTTPS\nrequests. HTTPS origins require gateway TLS termination before HTTP\ninspection. The first executed Proxy wins without terminating evaluation;\nlater denials still prevent forwarding. If none executes, existing\nforwarding and security semantics apply. Explicit client proxy requests,\nclient CONNECT tunnels, and Sandbox inline rules are not supported.\nWith explicit TLS Passthrough, Proxy instead selects a connection-level\nHTTP/HTTPS CONNECT tunnel to the origin, carrying client TLS unchanged.\nHTTP, body, and MCP inspection or modification are unavailable in this mode.")
     @com.fasterxml.jackson.annotation.JsonSetter(nulls = com.fasterxml.jackson.annotation.Nulls.SKIP)
     private io.openkruise.agents.client.v2.models.securityprofilespec.rules.actions.Proxy proxy;
 
