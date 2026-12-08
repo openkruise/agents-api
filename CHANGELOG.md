@@ -102,6 +102,74 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
     at all (zero or unset keeps it unlimited on both sides). On expiry
     the stream is cut with a clear error naming the
     option while the process keeps running in the sandbox.
+- Go: background command documentation and a complete two-phase example.
+  A "Background Commands" section in the four Go READMEs (runtime and e2b,
+  English and Chinese) documents `Commands.Start` as the equivalent of the
+  official E2B `commands.run(cmd, background=True)` (with `Run` as the
+  blocking convenience, and `Disconnect`/`ConnectToProcess` as the
+  lifecycle counterparts of the official `disconnect()`/`connect(pid)`),
+  the no-historical-output-on-reconnect
+  rule (redirect the command's output to a file and read it back via
+  `Files.Read`), sandboxID + pid persistence for cross-process reconnection,
+  and the command-timeout (`RunOpts.Timeout`, 0 = no limit) vs
+  sandbox-lifetime distinction. The new runnable example
+  `examples/background-command` covers background start → immediate return
+  → disconnect → reconnect from a new client process → wait → read the
+  result file → kill (with `-kill`, the reconnected process is killed early
+  via `CommandHandle.Kill`, surfacing envd's -1 exit for the killed process
+  as `*CommandExitError`). It runs against any environment via the E2B_*
+  variables (default template `code-interpreter`, private path-gateway
+  routing; SSL_CERT_FILE enables https against self-signed CAs):
+  `./background-command -phase start`, then `-phase reconnect` (or
+  `-phase reconnect -kill`) from a new process within the 600s sandbox
+  lifetime.
+  Documentation and example only — no SDK API or behavior change.
+- Java: background command documentation and a complete two-phase example.
+  A "Background Commands" section in the four Java READMEs (runtime package
+  and e2b, English and Chinese) documents `runBackground` as the
+  equivalent of the official E2B `commands.run(cmd, background=True)`
+  (with `run` as the blocking convenience, and `disconnect()`/`connect(pid)`
+  as the lifecycle counterparts of the official
+  `disconnect()`/`connect(pid)`), the no-historical-output-on-reconnect
+  rule (redirect the command's output to a file and read it back via
+  `Filesystem.readText`), sandboxID + pid persistence for cross-process
+  reconnection, and the command-timeout (`RunOptions.timeoutMs`, 0 = no
+  limit) vs sandbox-lifetime distinction. The new runnable example
+  `SandboxBackgroundCommandExample` (in the e2b module's examples) covers
+  the same lifecycle — background start → immediate return → disconnect →
+  reconnect from a new JVM process → wait → read the result file → kill
+  (with `-kill`, the reconnected process is killed early via
+  `CommandHandle.kill()`; a killed process reports exit code -1 — the SDK
+  synthesizes -1 on the kill path and envd itself reports -1 for a
+  SIGKILL). The result-file read also demonstrates the new files user
+  semantics: without `BG_READ_USER` no username is sent and envd's default
+  user runs the read. It runs against any environment via the same E2B_*
+  variables (default template `code-interpreter`, private path-gateway
+  routing; SSL_CERT_FILE enables https against self-signed CAs) with the
+  prebuilt jar: `java -cp "agents-client-e2b-0.6.0.jar:lib/*"
+  io.openkruise.agents.client.examples.SandboxBackgroundCommandExample
+  start`, then `reconnect` (or `reconnect -kill`) from a new JVM within
+  the 600s sandbox lifetime. Documentation and example only — no SDK API
+  or behavior change.
+
+### Changed
+
+- Go: `Filesystem` `Read`/`ReadText`/`ReadStream`/`Write`/`WriteText` no
+  longer send a hardcoded `username=node` when no user is passed. Aligned
+  with the official E2B SDKs: the `username` query parameter is sent only
+  when a user is explicitly provided, and envd runs the operation as its
+  configured default user otherwise. Fixes 401 `unknown user node` errors
+  on sandbox images without a `node` user. (The official fallback to
+  `user` for envd < 0.4.0 is not implemented — every envd version
+  supported here has a default user.)
+- Java: `Filesystem` `read`/`readText`/`readStream`/`readTextStream`/
+  `write`/`writeText` no longer default to a hardcoded `username=root`.
+  Aligned with the official E2B SDKs (and with the Go change above): the
+  `username` query parameter is sent only when a user is explicitly
+  provided, and envd runs the operation as its configured default user
+  otherwise. The now-unused `EnvdMethods.DEFAULT_USERNAME` constant is
+  removed. (The official fallback to `user` for envd < 0.4.0 is not
+  implemented — every envd version supported here has a default user.)
 
 ### Fixed
 

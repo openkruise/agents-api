@@ -184,6 +184,48 @@ ErrorMessage   string
 }
 ```
 
+### 后台命令（Background Commands）
+
+`Commands.Start` 本身就等价于官方 E2B SDK 的 `commands.run(cmd, background=True)`：
+启动命令并立即返回句柄（携带 pid）、不等待结束。`Commands.Run` 才是"启动并等待"
+的阻塞便捷版 —— 等/不等待在方法层分流，与 Java 侧 `run` / `runBackground` 同构。
+`Disconnect` 与 `ConnectToProcess` 并非启动后台命令所需：它们对应官方的
+`CommandHandle.disconnect()` / `commands.connect(pid)`，服务于后续生命周期
+（断开不杀进程、按 pid 重连）。本 SDK 没有 `RunOpts.Background` 布尔字段。
+
+```go
+// 后台启动：Start 在 envd 确认 start 事件（携带 pid）后立即返回，
+// 命令随后在沙箱内继续运行。
+// Timeout: 0 禁用命令超时（对应官方 timeout=0；本实现未设置与 0 均为无限制，
+// 官方默认 60s）。
+h, _ := c.Commands.Start(ctx, "sleep 60; echo done > /tmp/result.txt", runtime.RunOpts{Timeout: 0})
+fmt.Println("pid =", h.Pid())
+
+// 断开订阅但不杀进程；此时客户端进程可以直接退出。
+h.Disconnect()
+
+// 之后在新的客户端进程上：按 pid 重新附着（pid 需自行持久化到进程外）并等待结束。
+h2, _ := c.Commands.ConnectToProcess(ctx, pid)
+res, _ := h2.Wait(nil, nil)
+```
+
+生命周期要点：
+
+- `Disconnect`、超时或连接中断只切断输出流 —— 进程继续在沙箱内运行；终止进程始终是显式操作（`CommandHandle.Kill` / `Commands.Kill`）。
+- `Wait` 返回时即释放输出流 —— 正常结束与出错都会关闭流并取消其子 context；只有想在命令结束前停止读取时才需要 `Disconnect`。
+- 非零退出码使 `Wait` 在返回结果的同时返回 `*CommandExitError`。
+- 流式 stdout/stderr 只投递给启动命令的那条连接，重连拿不到历史输出。需要历史输出请把命令输出重定向到文件，重连后用 `Files.Read` 读回。
+- 要在新客户端进程重连，sandboxID 与 pid 必须持久化到进程外（文件/DB）；没有它们就无法再次附着该命令。
+
+命令超时 vs 沙箱存活时间 —— 两个不同的时钟：
+
+| 时钟 | 约束范围 | 到期后果 |
+|---|---|---|
+| `RunOpts.Timeout`（0 = 无限制） | 命令的输出流 | 流报错失败；进程继续在沙箱内运行 |
+| 沙箱存活时间（控制面，创建沙箱时设定） | 整个沙箱 | 沙箱被销毁，后台进程随之终止 |
+
+完整可运行的两阶段示例（后台启动 → 断开 → 新进程重连 → 等待 → 读取结果文件 → kill）见 [examples/background-command](../examples/background-command)；reconnect 阶段加 `-kill` 可用 `CommandHandle.Kill` 提前终止重连的进程（被杀进程 envd 上报的 -1 退出码以 `*CommandExitError` 呈现），而非等待其自然结束。
+
 ### 示例
 
 ```go
@@ -216,7 +258,7 @@ h.Kill()
 | `MakeDir(ctx, path) (bool, error)`                                  | 递归创建目录；已存在返回 `false, nil`      |
 | `Rename(ctx, oldPath, newPath) (*EntryInfo, error)`                 | 重命名 / 移动                       |
 | `Remove(ctx, path) error`                                           | 删除文件或目录                        |
-| `Read(ctx, path, user...) ([]byte, error)`                          | 读取文件内容（二进制）；`user` 默认 `"node"` |
+| `Read(ctx, path, user...) ([]byte, error)`                          | 读取文件内容（二进制）；`user` 可选，缺省 → envd 默认用户 |
 | `ReadText(ctx, path, user...) (string, error)`                      | 读取文件内容（文本）                     |
 | `ReadStream(ctx, path, user...) (io.ReadCloser, error)`             | 流式读取文件；调用方需关闭            |
 | `Write(ctx, path, data []byte, user...) (*WriteInfo, error)`        | 写入文件内容（二进制）；自动创建父目录            |

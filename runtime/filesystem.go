@@ -18,7 +18,6 @@ import (
 
 const (
 	runtimeFilesRoute = "/files"
-	defaultUsername   = "node"
 )
 
 // EntryType represents the type of a filesystem entry.
@@ -82,6 +81,8 @@ func NewFilesystem(rpc filesystemconnect.FilesystemClient, httpClient, streaming
 
 // Read reads the content of a file and returns it as a byte slice.
 // An optional user can be provided to run the operation as that user.
+// When omitted, no username is sent and envd runs the operation as its
+// configured default user (official E2B semantics).
 func (f *Filesystem) Read(ctx context.Context, path string, user ...string) ([]byte, error) {
 	req, err := f.buildFileReadRequest(ctx, path, user...)
 	if err != nil {
@@ -143,6 +144,8 @@ func (f *Filesystem) ReadStream(ctx context.Context, path string, user ...string
 
 // ReadText reads the content of a file and returns it as a string.
 // An optional user can be provided to run the operation as that user.
+// When omitted, no username is sent and envd runs the operation as its
+// configured default user (official E2B semantics).
 func (f *Filesystem) ReadText(ctx context.Context, path string, user ...string) (string, error) {
 	data, err := f.Read(ctx, path, user...)
 	if err != nil {
@@ -155,6 +158,8 @@ func (f *Filesystem) ReadText(ctx context.Context, path string, user ...string) 
 // If the file already exists, it will be overwritten.
 // Writing to a path whose parent directories don't exist will create them automatically.
 // An optional user can be provided to run the operation as that user.
+// When omitted, no username is sent and envd runs the operation as its
+// configured default user (official E2B semantics).
 func (f *Filesystem) Write(ctx context.Context, path string, data []byte, user ...string) (*WriteInfo, error) {
 	body := &bytes.Buffer{}
 	writer := multipart.NewWriter(body)
@@ -173,11 +178,14 @@ func (f *Filesystem) Write(ctx context.Context, path string, data []byte, user .
 	u := *f.baseFileURL // shallow copy of pre-parsed URL
 	q := u.Query()
 	q.Set("path", path)
-	username := defaultUsername
+	// Official E2B semantics: a username is sent only when explicitly
+	// provided; without one envd runs the operation as its configured
+	// default user. (The official SDKs also send "user" for envd < 0.4.0,
+	// which never had a default user; the envd versions supported here all
+	// do, so that legacy fallback is intentionally not implemented.)
 	if len(user) > 0 && user[0] != "" {
-		username = user[0]
+		q.Set("username", user[0])
 	}
-	q.Set("username", username)
 	u.RawQuery = q.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), body)
@@ -211,6 +219,8 @@ func (f *Filesystem) Write(ctx context.Context, path string, data []byte, user .
 
 // WriteText writes a string to a file (convenience wrapper around Write).
 // An optional user can be provided to run the operation as that user.
+// When omitted, no username is sent and envd runs the operation as its
+// configured default user (official E2B semantics).
 func (f *Filesystem) WriteText(ctx context.Context, path string, content string, user ...string) (*WriteInfo, error) {
 	return f.Write(ctx, path, []byte(content), user...)
 }
@@ -364,11 +374,13 @@ func (f *Filesystem) buildFileReadRequest(ctx context.Context, path string, user
 	u := *f.baseFileURL // shallow copy of pre-parsed URL
 	q := u.Query()
 	q.Set("path", path)
-	username := defaultUsername
+	// Official E2B semantics: a username is sent only when explicitly
+	// provided; without one envd runs the operation as its configured
+	// default user (see the comment on the Write path for the legacy
+	// envd < 0.4.0 fallback note).
 	if len(user) > 0 && user[0] != "" {
-		username = user[0]
+		q.Set("username", user[0])
 	}
-	q.Set("username", username)
 	u.RawQuery = q.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
