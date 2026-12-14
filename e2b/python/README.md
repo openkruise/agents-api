@@ -165,11 +165,11 @@ recover a missing token when reconnecting by Sandbox ID.
 
 ## Development
 
-Run the unit test suite with the dev extra:
+Install both extras to include the template tests in the unit test suite.
 
 ```bash
 cd e2b/python
-pip install -e ".[dev]"
+pip install -e ".[dev,custom-template]"
 pytest tests/ -v
 ```
 
@@ -180,23 +180,33 @@ suite against every e2b version in the supported range on each pull request.
 
 
 
-## Custom Template API (P7)
+## Custom Template API
 
-This is an additive protocol entrypoint, **not** E2B's `Template` build DSL.
-Install the workload model extra without renaming the existing package:
+`openkruise_agents.Template` manages templates through `/v1/templates`.
+Install the workload models from the `e2b/python` directory.
 
 ```bash
 pip install -e '.[custom-template]'
 ```
 
+The team API key selects the store for every template operation. A key bound
+to `substrate` uses Substrate. Other keys, including unbound keys, use
+Kubernetes. Omit `backend` from both the request and the spec. Use the same
+key to create, read and delete a template.
+
+For Kubernetes, set `E2B_DOMAIN` and `E2B_API_KEY` before running this example.
+
 ```python
 from openkruise_agents import Sandbox, Template, patch_e2b
+from openkruise_agents.models import Container, RuntimeConfig, SandboxTemplateSpec
 
-# Existing E2B_DOMAIN / E2B_API_KEY initialization, with an explicit team key.
-# Native E2B-format keys can use kruise_agents.keys.encode_for_e2b_sdk.
-patch_e2b(https=False, validate_key=False)  # Plaintext local deployment only.
+patch_e2b(validate_key=False)
 template = Template.build(
-    name=name, spec=spec,
+    name="python-demo.v1",
+    spec=SandboxTemplateSpec(
+        containers=[Container(name="main", image="python:3.12")],
+        runtimes=[RuntimeConfig(name="agent-runtime")],
+    ),
     metadata={"labels": {"project": "analysis"},
               "annotations": {"description": "Python workload"}},
 )
@@ -211,6 +221,42 @@ explicit name cleanup after inspecting the error; do not delete a pre-existing
 template merely because build returned 409.
 Examples are opt-in and require a real deployment; unit tests use mock HTTP only.
 
+### Substrate example
+
+Set `E2B_API_KEY` to a Substrate-bound team key and `TEMPLATE_IMAGE` to a
+digest-pinned image that includes `sleep`. For local HTTP access, keep both
+port forwards running. The manager serves templates on 8081. The gateway
+serves sandbox requests and the data plane on 7788.
+
+```bash
+kubectl -n sandbox-system port-forward svc/sandbox-manager 8081:8081 &
+kubectl -n sandbox-system port-forward svc/sandbox-gateway 7788:7788 &
+export E2B_DOMAIN=127.0.0.1:7788
+python examples/custom_template.py --http --substrate-image "${TEMPLATE_IMAGE:?Set TEMPLATE_IMAGE}"
+```
+
+`--substrate-image` configures the workload. This example disables the golden
+snapshot with `CheckpointStrategy(enable=False)`, so creation can return
+`Ready` immediately. Omit `--http` when using HTTPS.
+
+Substrate accepts two optional annotations in the top-level `metadata`
+argument to `Template.build()`. For example, to choose a worker pool and
+the container that runs envd, pass the following dictionary.
+
+```python
+metadata = {
+    "annotations": {
+        "worker-selector": "pool=qa,region=west",
+        "envd-inject-container": "main",
+    }
+}
+```
+
+The worker selector accepts up to ten comma-separated `key=value` pairs.
+Omit it to allow any pool. The envd target must name a declared container
+and defaults to the first one. Substrate rejects other annotation keys and
+nonempty `metadata.labels` with HTTP 400.
+
 ### Routing and connections
 
 The custom SDK derives an origin from the **final existing** E2B API URL:
@@ -221,9 +267,10 @@ Userinfo URLs are rejected. This does **not** mutate `E2B_API_URL`, install the
 legacy patch implicitly, or change any instance/data-plane route.
 
 Template requests reuse E2B authentication, headers, proxy, TLS verification,
-and transport construction. Existing auth/timeout/header/proxy options may be
-passed to operations; no public client, custom URL, port, namespace, or new
-connection setting is added. A handle retains the connection snapshot for wait.
+and transport construction. A handle retains the connection snapshot for wait.
+The legacy `access_token` option supplies a Bearer token even on E2B versions
+that removed this option. An explicit `Authorization` header takes precedence,
+with `api_headers` overriding `headers`. The team key still travels in `X-API-Key`.
 The old `kruise_agents` package and the native E2B/Sandbox entrypoints remain
 unchanged. Workload models use the optional Kubernetes dependency, not a cluster
 client; importing or serializing them does not load kubeconfig.
@@ -231,22 +278,22 @@ client; importing or serializing them does not load kubeconfig.
 The deployment must actually expose port 8081. HTTPS requires TLS on that
 frontend port. A Service/Ingress mapping 443 to backend 8081 does not alone make
 `host:8081` reachable. There is no fallback to `/kruise/api` or a guessed gateway
-path. Backend Service/TLS rollout and live acceptance belong to P8.
+path.
 
 ### Inputs and results
 
-- The backend (Kubernetes or Substrate) is chosen by the API key's binding;
-  requests carry no backend selector. A creation returns `Pending` or `Building`.
+- Names follow Kubernetes DNS-1123 subdomain validation. Use 1–253 characters
+  with lowercase letters, digits, hyphens and dots. Each dot-separated part
+  must start and end with a letter or digit.
+- `Template.build()` accepts HTTP 201 with `Pending`, `Building` or `Ready`.
 - Optional top-level `metadata` accepts a dictionary with `labels` and/or
   `annotations` string maps only, not native ObjectMeta. Unknown fields, null
   maps/values, non-string entries and keys under `agents.kruise.io` (including
   subdomains) are rejected. Omitted/UNSET metadata is not sent; `None` sends null.
   The backend validates Kubernetes key/value syntax and bounds the total size.
   Standard `app.kubernetes.io/name` is supported.
-- The backend stores the metadata on the template object itself and never
-  injects it into the Pod template. A key bound to the Substrate backend cannot
-  carry metadata; the request fails with 400.
-
+- Kubernetes stores metadata on the template object. The Pod template does
+  not inherit it. See the Substrate example above for its annotation rules.
 - `SandboxTemplateSpec` accepts the complete native `kubernetes.client.V1PodSpec`
   via `pod_spec`, or `containers` plus native PodSpec keyword fields. Sandbox
   policy covers runtimes, PVC templates, persistence, the snapshot strategy and
@@ -259,23 +306,23 @@ path. Backend Service/TLS rollout and live acceptance belong to P8.
   `acr://<registry>/<repository>` for a microsandbox workload, otherwise the
   backend's deployment default applies. It is distinct from the Kubernetes-only
   build option of the same name.
-- A key bound to the Substrate backend must build with digest-pinned images
-  (`image@sha256:...`), containers whose `requests` mirror `limits`, and no
-  init or ephemeral containers; `runtimes` and `pause_strategy` are not carried
-  over. The backend rejects the rest with 400.
+- Substrate requires digest-pinned images (`image@sha256:...`) and positive
+  CPU and memory limits. Omit `requests` or match the limits exactly.
+  Substrate rejects init and ephemeral containers, `runtimes` and
+  `pause_strategy` with HTTP 400.
 - `TemplateBuildOptions` carries the Kubernetes-backend build options:
   `checkpoint`, `imageCache`, `businessProcess` and `runCommands`, where a
   `RunCommand` is a shell string or an ordered list plus an optional `user`.
   The backend refuses each of them with 400 for a key bound to another backend.
   Standard container/volume/security fields use native Kubernetes model types,
   not a reduced image/CPU-only DSL.
-- PVC input supports `metadata.name`/`spec` only. Kubernetes itself supports
-  labels/annotations, but current backend PVC materialization does not propagate
-  those fields; the API rejects them rather than accepting ineffective settings.
+- `VolumeClaimTemplate` takes a name and a PVC spec. It serializes only
+  `metadata.name` and `spec`.
 - `UNSET` omits a field, `None` emits null, and zero/False are preserved.
 - Results contain `name`, `id` (wire `templateId`, which equals the name),
-  `status`, and optional failure `message`; `metadata` is `{}` unless the server
-  returns business metadata. GET may return `Failed` as normal data.
+  `status`, and optional failure `message`. The current server omits business
+  metadata from summaries, so `template.metadata` is `{}`. GET may return
+  `Failed` as normal data.
 - `wait_until_ready` polls the template by name and shares one monotonic budget
   across requests/sleeps. It caps HTTP phase timeouts by the remaining budget and
   rejects late success. `Ready` succeeds; `Failed`/`Deleting`, auth failures and

@@ -41,7 +41,8 @@ _ALLOWED_CONNECTION_OPTIONS = {
     "logger",
 }
 _STATUSES = {"Unknown", "Pending", "Building", "Ready", "Failed", "Deleting"}
-_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_DNS_LABEL = r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?"
+_NAME = re.compile(rf"{_DNS_LABEL}(?:\.{_DNS_LABEL})*")
 _DEFAULT_OPTIONS = object()
 
 
@@ -73,9 +74,20 @@ def _config(options: dict) -> ConnectionConfig:
             f"unsupported Template connection options: {', '.join(sorted(unsupported))}"
         )
     values = dict(options)
+    # Newer E2B versions removed access_token. Keep it as a fallback for
+    # explicit headers, with the same precedence on both SDK generations.
+    token = values.pop("access_token", None)
     for key in ("headers", "api_headers"):
         if values.get(key) is not None:
-            values[key] = dict(values[key])
+            values[key] = {
+                "Authorization" if name.lower() == "authorization" else name: value
+                for name, value in dict(values[key]).items()
+            }
+    if token:
+        values["headers"] = {
+            "Authorization": f"Bearer {token}",
+            **(values.get("headers") or {}),
+        }
     return ConnectionConfig(**values)
 
 
@@ -96,9 +108,16 @@ def _origin(api_url: str) -> str:
         raise ValueError(f"invalid existing E2B API address: {exc}") from exc
 
 
+def _valid_name(name: str) -> bool:
+    # Match Kubernetes IsDNS1123Subdomain, which limits the total length.
+    return (
+        isinstance(name, str) and len(name) <= 253 and _NAME.fullmatch(name) is not None
+    )
+
+
 def _name(name: str) -> str:
-    if not isinstance(name, str) or not _NAME.fullmatch(name):
-        raise ValueError("name must be a lowercase DNS label, 1-63 characters")
+    if not _valid_name(name):
+        raise ValueError("name must be a DNS-1123 subdomain, 1-253 characters")
     return name
 
 
@@ -215,7 +234,7 @@ class Template:
                 "Template response is missing name/templateId/status"
             )
         name, template_id, status = value["name"], value["templateId"], value["status"]
-        if not isinstance(name, str) or not _NAME.fullmatch(name):
+        if not _valid_name(name):
             raise TemplateProtocolError("invalid template name in response")
         if template_id != name:
             raise TemplateProtocolError("templateId in response must equal the name")
@@ -263,9 +282,10 @@ class Template:
         result = cls._parse(
             _json(_request(config, "POST", "/v1/templates", body=body), 201), config
         )
-        if result.name != name or result.status not in {"Pending", "Building"}:
+        if result.name != name or result.status not in {"Pending", "Building", "Ready"}:
             raise TemplateProtocolError(
-                "creation response must report the requested Pending or Building template"
+                "creation response must report the requested template "
+                "with status Pending, Building or Ready"
             )
         return result
 

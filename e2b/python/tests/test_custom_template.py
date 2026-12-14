@@ -63,7 +63,7 @@ def mock_transport(monkeypatch):
     transport = httpx.MockTransport(handle)
     from e2b.api import client_sync
 
-    monkeypatch.setattr(client_sync, "get_transport", lambda _config: transport)
+    monkeypatch.setattr(client_sync, "get_transport", lambda _config, **kw: transport)
     return requests, responder
 
 
@@ -120,8 +120,11 @@ def test_full_workflow_and_legacy_consumption(mock_transport, monkeypatch):
                 200, json=summary(observed.pop(0) if observed else "Ready")
             )
         # Real existing E2B Sandbox.create/kill; no custom consumption route.
-        assert request.url.path.startswith("/kruise/api/sandboxes")
         if request.method == "POST":
+            assert request.url.path in (
+                "/kruise/api/sandboxes",
+                "/kruise/api/v2/sandboxes",
+            )
             assert json.loads(request.content)["templateID"] == "demo"
             return httpx.Response(
                 201,
@@ -133,6 +136,8 @@ def test_full_workflow_and_legacy_consumption(mock_transport, monkeypatch):
                     "domain": "example.test",
                 },
             )
+        assert request.method == "DELETE"
+        assert request.url.path == "/kruise/api/sandboxes/sbx-1"
         return httpx.Response(204)
 
     responder[0] = serve
@@ -171,6 +176,27 @@ def test_auth_headers_transport_and_environment_preserved(mock_transport):
     assert requests[0].url.query == b""
     assert requests[0].url.fragment == ""
     assert os.environ["E2B_API_URL"] == original
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ({}, "Bearer legacy"),
+        ({"headers": {"authorization": "Bearer explicit"}}, "Bearer explicit"),
+        (
+            {
+                "headers": {"Authorization": "Bearer default"},
+                "api_headers": {"authorization": "Bearer custom"},
+            },
+            "Bearer custom",
+        ),
+    ],
+)
+def test_access_token_fallback_keeps_team_key(mock_transport, options, expected):
+    requests, _ = mock_transport
+    Template.get("demo", access_token="legacy", **options)
+    assert requests[0].headers.get_list("authorization") == [expected]
+    assert requests[0].headers["X-API-KEY"] == "team-key"
 
 
 def test_build_options_wire_shape():
@@ -479,18 +505,90 @@ def test_post_failure_is_not_retried_or_rolled_back(mock_transport):
     assert len(requests) == 1 and requests[0].method == "POST"
 
 
-@pytest.mark.parametrize("status", ["Pending", "Building"])
-def test_build_accepts_pending_or_building(mock_transport, status):
+@pytest.mark.parametrize("status", ["Pending", "Building", "Ready"])
+def test_build_accepts_creation_status(mock_transport, status):
     _, responder = mock_transport
     responder[0] = lambda _request: httpx.Response(201, json=summary(status))
     assert Template.build(name="demo", spec=minimal_spec()).status == status
 
 
-def test_build_rejects_settled_creation_response(mock_transport):
+@pytest.mark.parametrize("status", ["Failed", "Deleting", "Unknown"])
+def test_build_rejects_unexpected_creation_status(mock_transport, status):
     _, responder = mock_transport
-    responder[0] = lambda _request: httpx.Response(201, json=summary("Ready"))
+    responder[0] = lambda _request: httpx.Response(201, json=summary(status))
     with pytest.raises(TemplateProtocolError):
         Template.build(name="demo", spec=minimal_spec())
+
+
+def test_substrate_build_without_golden_snapshot(mock_transport):
+    requests, responder = mock_transport
+    responder[0] = lambda _request: httpx.Response(201, json=summary("Ready"))
+    annotations = {"worker-selector": "pool=qa", "envd-inject-container": "main"}
+    spec = SandboxTemplateSpec(
+        containers=[
+            Container(
+                name="main",
+                image="registry.example.com/app@sha256:" + "a" * 64,
+                resources=k8s.V1ResourceRequirements(
+                    limits={"cpu": "1", "memory": "2Gi"}
+                ),
+            )
+        ],
+        checkpoint=CheckpointStrategy(enable=False),
+    )
+    template = Template.build(
+        name="demo", spec=spec, metadata={"annotations": annotations}
+    )
+    assert template.status == "Ready"
+    assert len(requests) == 1
+    body = json.loads(requests[0].content)
+    assert body["metadata"] == {"annotations": annotations}
+    assert body["spec"]["checkpoint"] == {"enable": False}
+    assert "backend" not in body and "backend" not in body["spec"]
+
+
+def test_backend_selector_is_not_a_template_option(mock_transport):
+    requests, _ = mock_transport
+    with pytest.raises(TypeError, match="backend"):
+        Template.build(name="demo", spec=minimal_spec(), backend="substrate")
+    assert not requests
+
+
+@pytest.mark.parametrize("name", ["demo.v2", "a" * 64, "a." * 126 + "b"])
+def test_dns_subdomain_lifecycle(mock_transport, name):
+    requests, responder = mock_transport
+    item = summary("Ready", name=name)
+
+    def serve(request):
+        if request.method == "POST":
+            assert json.loads(request.content)["name"] == name
+            return httpx.Response(201, json=summary("Building", name=name))
+        if request.url.path == "/v1/templates":
+            return httpx.Response(200, json=[summary(), item])
+        assert request.url.path == "/v1/templates/" + name
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(200, json=item)
+
+    responder[0] = serve
+    assert Template.build(name=name, spec=minimal_spec()).id == name
+    assert Template.get(name).name == name
+    assert [t.name for t in Template.list()] == ["demo", name]
+    Template.delete(name)
+    assert [r.method for r in requests] == ["POST", "GET", "GET", "DELETE"]
+
+
+@pytest.mark.parametrize(
+    "name", ["", ".a", "a.", "a..b", "a.-b", "a-.b", "A", "a_b", "a/b", "a" * 254]
+)
+def test_invalid_subdomain_rejected_on_input_and_output(mock_transport, name):
+    requests, responder = mock_transport
+    with pytest.raises(ValueError):
+        Template.get(name)
+    assert not requests
+    responder[0] = lambda _request: httpx.Response(200, json=[summary(name=name)])
+    with pytest.raises(TemplateProtocolError):
+        Template.list()
 
 
 @pytest.mark.parametrize(
