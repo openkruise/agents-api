@@ -41,12 +41,14 @@ public class Actions implements io.fabric8.kubernetes.api.model.KubernetesResour
     }
 
     /**
-     * Bypass forwards the request and skips all remaining actions and rules
-     * across matching profiles, including TCPRules. Independent platform
-     * authorization still applies. False is equivalent to omission.
+     * Bypass runs last in every HTTP rule. Block or a denying MCPToolPolicy
+     * still rejects the request. Bypass preserves earlier mutations, forwards
+     * the request and skips remaining HTTP rules and TCPRules across profiles.
+     * Independent platform authorization still applies. False is equivalent
+     * to omission.
      */
     @com.fasterxml.jackson.annotation.JsonProperty("bypass")
-    @com.fasterxml.jackson.annotation.JsonPropertyDescription("Bypass forwards the request and skips all remaining actions and rules\nacross matching profiles, including TCPRules. Independent platform\nauthorization still applies. False is equivalent to omission.")
+    @com.fasterxml.jackson.annotation.JsonPropertyDescription("Bypass runs last in every HTTP rule. Block or a denying MCPToolPolicy\nstill rejects the request. Bypass preserves earlier mutations, forwards\nthe request and skips remaining HTTP rules and TCPRules across profiles.\nIndependent platform authorization still applies. False is equivalent\nto omission.")
     @com.fasterxml.jackson.annotation.JsonSetter(nulls = com.fasterxml.jackson.annotation.Nulls.SKIP)
     private Boolean bypass;
 
@@ -126,18 +128,22 @@ public class Actions implements io.fabric8.kubernetes.api.model.KubernetesResour
     }
 
     /**
-     * Proxy alone selects an unauthenticated upstream proxy for HTTP/HTTPS
+     * Proxy selects an unauthenticated upstream proxy for HTTP/HTTPS
      * requests. HTTPS origins require gateway TLS termination before HTTP
-     * inspection. The first executed Proxy wins without terminating evaluation;
-     * later denials still prevent forwarding. If none executes, existing
-     * forwarding and security semantics apply. Explicit client proxy requests,
-     * client CONNECT tunnels, and Sandbox inline rules are not supported.
+     * inspection. Proxy preserves earlier mutations and skips all remaining
+     * HTTP rules and TCPRules across matching profiles. Bypass in the same
+     * HTTP rule is redundant. Place required denials before Proxy.
+     * Explicit client proxy requests, client CONNECT tunnels and Sandbox
+     * inline rules are unsupported.
      * With explicit TLS Passthrough, Proxy instead selects a connection-level
      * HTTP/HTTPS CONNECT tunnel to the origin, carrying client TLS unchanged.
      * HTTP, body, and MCP inspection or modification are unavailable in this mode.
+     * In both modes, remaining TCPRules are skipped for both the origin and
+     * proxy. Earlier terminal decisions and independent platform restrictions
+     * still apply.
      */
     @com.fasterxml.jackson.annotation.JsonProperty("proxy")
-    @com.fasterxml.jackson.annotation.JsonPropertyDescription("Proxy alone selects an unauthenticated upstream proxy for HTTP/HTTPS\nrequests. HTTPS origins require gateway TLS termination before HTTP\ninspection. The first executed Proxy wins without terminating evaluation;\nlater denials still prevent forwarding. If none executes, existing\nforwarding and security semantics apply. Explicit client proxy requests,\nclient CONNECT tunnels, and Sandbox inline rules are not supported.\nWith explicit TLS Passthrough, Proxy instead selects a connection-level\nHTTP/HTTPS CONNECT tunnel to the origin, carrying client TLS unchanged.\nHTTP, body, and MCP inspection or modification are unavailable in this mode.")
+    @com.fasterxml.jackson.annotation.JsonPropertyDescription("Proxy selects an unauthenticated upstream proxy for HTTP/HTTPS\nrequests. HTTPS origins require gateway TLS termination before HTTP\ninspection. Proxy preserves earlier mutations and skips all remaining\nHTTP rules and TCPRules across matching profiles. Bypass in the same\nHTTP rule is redundant. Place required denials before Proxy.\nExplicit client proxy requests, client CONNECT tunnels and Sandbox\ninline rules are unsupported.\nWith explicit TLS Passthrough, Proxy instead selects a connection-level\nHTTP/HTTPS CONNECT tunnel to the origin, carrying client TLS unchanged.\nHTTP, body, and MCP inspection or modification are unavailable in this mode.\nIn both modes, remaining TCPRules are skipped for both the origin and\nproxy. Earlier terminal decisions and independent platform restrictions\nstill apply.")
     @com.fasterxml.jackson.annotation.JsonSetter(nulls = com.fasterxml.jackson.annotation.Nulls.SKIP)
     private io.openkruise.agents.client.v2.models.globalsecurityprofilespec.rules.actions.Proxy proxy;
 
