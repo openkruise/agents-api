@@ -21,6 +21,8 @@ e2b/
 ├── api/                              #   OpenAPI 生成的 REST 客户端（sandbox 管理）
 ├── sandbox.go                        #   Sandbox 结构体：Create / Connect / Pause / Kill
 ├── sandbox_api.go                    #   底层 REST 客户端（SandboxApi）：List / GetInfo / Kill / ...
+├── volume.go                         #   VolumeApi（Create / Connect / List / Destroy）+ Volume 内容操作
+├── errors.go                         #   类型化错误：AuthenticationError / RateLimitError / VolumeError / ...
 └── config.go                         #   ConnectionConfig：Protocol / Scheme / Domain / API URL
 ```
 
@@ -103,6 +105,7 @@ func main() {
 | `WithProtocol(p Protocol)`            | 路由协议，默认 `ProtocolNative`                          |
 | `WithAPIURL(url string)`              | **最高优先级**：直接覆盖 API base URL，绕过 Protocol/Domain 拼装 |
 | `WithSandboxBaseURL(url string)`      | **最高优先级**：直接覆盖 sandbox envd base URL              |
+| `WithVolumeAPIURL(url string)`       | Volume 内容 API 的 base URL（`E2B_VOLUME_API_URL`）；默认为 `https://api.<volume domain>`（BYOC）或 API URL |
 | `WithCodeInterpreterPort(port int)`   | 代码解释器端口，默认 `49999`                              |
 | `WithRequestTimeout(d time.Duration)` | 单次请求（list/kill/sendInput）的超时；同时限制 Start/ConnectToProcess 等待命令启动的时长。默认 60s。0 禁用单次请求超时，等待命令启动则仍回退 60s 默认值                                  |
 | `WithHTTPClient(client *http.Client)` | 自定义 HTTP 客户端用于 API 请求                            |
@@ -162,6 +165,7 @@ e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
 | `WithEnvVars(map)`           | 注入 sandbox 的环境变量              |
 | `WithAutoPause(bool)`        | 是否启用自动暂停                      |
 | `WithSecure(bool)`           | 启用安全模式                        |
+| `WithVolumeMounts([]api.SandboxVolumeMount)` | 将 volume 挂载到 sandbox，见 [Volume（VolumeApi / Volume）](#volumevolumeapi--volume) |
 
 ### Sandbox 实例方法
 
@@ -260,6 +264,157 @@ for {
 
 fmt.Printf("总计: %d 个 sandbox\n", len(allSandboxes))
 ```
+
+---
+
+## Volume（VolumeApi / Volume）
+
+Volume 是可挂载到 sandbox 中的持久化文件系统。接口与 E2B 官方 SDK 的 `Volume` 一致：`VolumeApi` 在控制面管理 volume 生命周期，`Volume` 实例通过 volume 内容 API 操作 volume 内容——内容操作不依赖运行中的 sandbox。
+
+完整示例：[examples/volume-example](../examples/volume-example)（创建 → 内容操作 → 挂载到 sandbox 并验证 → 重新连接 → 销毁；加 `-keep` 可保留 volume 和 sandbox）。同一个 volume 以不同 subPath 挂载多次：[examples/volume-subpath-example](../examples/volume-subpath-example)。
+
+```go
+volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(
+	e2b.WithAPIKey("xxx"),
+	e2b.WithDomain("example.com"),
+))
+
+// 创建 volume 并写入文件
+vol, err := volApi.Create(ctx, "my-vol")
+if _, err := vol.WriteFile(ctx, "data/hello.txt", []byte("Hello, volume!")); err != nil {
+	log.Fatal(err)
+}
+
+// 将其挂载到新 sandbox 的 /mnt/my-data
+sb, err := e2b.Create(ctx, "code-interpreter",
+	e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
+	e2b.WithVolumeMounts([]api.SandboxVolumeMount{{Name: vol.Name, Path: "/mnt/my-data"}}),
+)
+```
+
+### 同一个 volume 以 subPath 挂载多次（Agents）
+
+`SandboxVolumeMount` 与官方一致只有 name 和 path。在 Agents 上还可以把同一个 volume 挂到多个路径，每个路径暴露它的一个 `subPath`（或整个 volume）：通过 CSI 挂载元数据 `e2b.agents.kruise.io/csi-volume-config` 传入 `CSIMountConfig` 的 JSON 数组，`pvName` 填 volumeID。服务端会把每个 `subPath` 合并到 volume 的 CSI 路径上，因此这些挂载都是同一个 volume 的不同视图。若某个挂载路径同时出现在 `WithVolumeMounts` 中，以这里的配置为准。
+
+```go
+import agentsv1alpha1 "github.com/openkruise/agents-api/agents/v1alpha1"
+
+csiMounts := []agentsv1alpha1.CSIMountConfig{
+	{PvName: vol.VolumeID, MountPath: "/mnt/my-vol/whole"},
+	{PvName: vol.VolumeID, MountPath: "/mnt/my-vol/data", SubPath: "data"},
+}
+raw, _ := json.Marshal(csiMounts)
+metadata := map[string]string{agentsv1alpha1.AnnotationCSIVolumeConfig: string(raw)}
+
+sb, err := e2b.Create(ctx, "code-interpreter",
+	e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
+	e2b.WithMetadata(metadata),
+)
+```
+
+### VolumeApi
+
+每个方法都支持按次传入 `ConnectionConfigOption` 覆盖配置（`opts ...ConnectionConfigOption`），对应官方的按次连接配置。
+
+| 方法                                                   | 说明                                                                   |
+|------------------------------------------------------|----------------------------------------------------------------------|
+| `Create(ctx, name, opts...) (*Volume, error)`        | 创建 volume（官方：`Volume.create`）；支持下面列出的 Agents 存储选项 |
+| `Connect(ctx, volumeID, opts...) (*Volume, error)`   | 按 ID 连接已存在的 volume，走 Agents 的 `POST /volumes/connect` 路由（官方：`Volume.connect`）；404 返回 `*VolumeNotFoundError` |
+| `GetInfo(ctx, volumeID, opts...) (*VolumeAndToken, error)` | 返回 volume 信息和 token；404 返回 `*VolumeNotFoundError`（官方：`Volume.getInfo`）            |
+| `List(ctx, opts...) ([]VolumeInfo, error)`           | 列出全部 volume；响应体为空时返回空列表（官方：`Volume.list`）                                     |
+| `Destroy(ctx, volumeID, opts...) (bool, error)`      | 删除 volume；不存在时返回 `false, nil`（官方：`Volume.destroy`）                                |
+
+`Create` 的 Agents 存储选项（对应 `x-e2b-kruise-volume-*` 扩展请求头；未设置的项使用服务端 StorageClass 的默认值）：
+
+| 选项                                        | 请求头                                     | 含义                                                        |
+|---------------------------------------------|--------------------------------------------|-------------------------------------------------------------|
+| `WithVolumeStorageClass(name)`              | `x-e2b-kruise-volume-storage-class`        | 使用的 StorageClass；留空则解析 Agents 默认类                |
+| `WithVolumeAccessMode(mode)`                | `x-e2b-kruise-volume-access-mode`          | `ReadWriteOnce`、`ReadOnlyMany`、`ReadWriteMany`、`ReadWriteOncePod` |
+| `WithVolumeSize(size)`                      | `x-e2b-kruise-volume-size`                 | PVC 容量，Kubernetes quantity 格式，如 `"10Gi"`             |
+| `WithVolumeWaitSuccessSeconds(seconds)`     | `x-e2b-kruise-volume-wait-success-seconds` | 等待 PVC 绑定的秒数；0 使用服务端默认值                      |
+
+```go
+vol, err := volApi.Create(ctx, "my-volume",
+	e2b.WithVolumeStorageClass("standard"), e2b.WithVolumeAccessMode("ReadWriteMany"), e2b.WithVolumeSize("10Gi"))
+```
+
+`Volume` 持有 `VolumeID`、`Name`、`Token`、`Domain`（BYOC 内容 API 域名），也可通过 `NewVolume(volumeID, name, token, domain string, config *ConnectionConfig)` 在本地构造——对应官方的 `new Volume(...)` 构造函数，不发起 API 调用。
+
+### Volume 内容方法
+
+| 方法                                                                                            | 说明                                                    |
+|-----------------------------------------------------------------------------------------------|-------------------------------------------------------|
+| `GetInfo(ctx, path, opts...) (*VolumeEntryStat, error)`                                       | 文件/目录信息；404 返回 `*VolumePathNotFoundError`                 |
+| `Exists(ctx, path, opts...) (bool, error)`                                                   | 路径是否存在；不存在返回 `false, nil`                                |
+| `List(ctx, path, depth, opts...) ([]VolumeEntryStat, error)`                                 | 列出目录；`depth` 为 0 时由服务端决定递归深度（默认 1）                     |
+| `MakeDir(ctx, path, opts *VolumeWriteOpts, cfgOpts...) (*VolumeEntryStat, error)`             | 创建目录；`Force` 会递归创建缺失的父目录                               |
+| `UpdateMetadata(ctx, path, metadata VolumeMetadataOpts, opts...) (*VolumeEntryStat, error)`  | 更新 uid / gid / mode                                    |
+| `Remove(ctx, path, opts...) error`                                                           | 删除文件或目录；路径不存在返回 `*VolumePathNotFoundError`                  |
+| `ReadFile(ctx, path, opts...) ([]byte, error)`                                               | 将文件读入内存；空文件返回空切片                                  |
+| `ReadFileStream(ctx, path, opts *VolumeReadOpts, cfgOpts...) (io.ReadCloser, error)`         | 流式读取；调用方必须 `Close`                                    |
+| `WriteFile(ctx, path, data []byte, opts *VolumeWriteOpts, cfgOpts...) (*VolumeEntryStat, error)` | 写入字节；仅在设置 `Force` 时覆盖已存在的文件                            |
+| `WriteFileStream(ctx, path, data io.Reader, opts *VolumeWriteOpts, cfgOpts...) (*VolumeEntryStat, error)` | 流式写入，不在内存中缓冲                                 |
+
+选项与官方的 `VolumeWriteOpts` / `VolumeMetadataOpts` / `VolumeReadOpts` 一致（nil 字段不会发送）：
+
+```go
+type VolumeMetadataOpts struct {
+    UID  *uint32
+    GID  *uint32
+    Mode *uint32
+}
+
+type VolumeWriteOpts struct {
+    VolumeMetadataOpts
+    Force *bool // MakeDir：递归创建父目录；WriteFile：覆盖已存在的文件
+}
+
+type VolumeReadOpts struct {
+    StreamIdleTimeout *time.Duration // ReadFileStream：超过该时间没有收到数据块则失败；nil = 文件超时（1 小时，或本次调用传入的请求超时），0 = 关闭
+}
+```
+
+`VolumeEntryStat` 包含 `Name`、`Type`（`VolumeFileTypeFile` / `VolumeFileTypeDirectory` / `VolumeFileTypeSymlink`）、`Path`、`Size`、`Mode`、`UID`、`GID`、`Atime`、`Mtime`、`Ctime` 以及软链接的 `Target`。
+
+### 错误
+
+Volume 相关失败以类型化错误返回，与官方的错误层级一致：
+
+| HTTP          | 错误类型                                                  |
+|---------------|-------------------------------------------------------|
+| 401           | `*AuthenticationError`                                |
+| 429           | `*RateLimitError`                                     |
+| 503           | `*ServiceBusyError`                                   |
+| volume 不存在 | `*VolumeNotFoundError`（内嵌 `VolumeError`）          |
+| 路径不存在     | `*VolumePathNotFoundError`（内嵌 `VolumeError`）        |
+| 其他          | `*VolumeError{StatusCode, Message}`                   |
+
+消息取响应体的 `message` 字段，缺失时回退为状态文本（`VolumeError` 为 `"<status>: <message>"`）。可用 `e2b.AsVolumeError(err)` 取出内嵌的 `VolumeError`：
+
+```go
+if _, err := vol.GetInfo(ctx, "missing.txt"); err != nil {
+    var pathErr *e2b.VolumePathNotFoundError
+    if errors.As(err, &pathErr) {
+        // 路径不存在
+    }
+}
+if volErr, ok := e2b.AsVolumeError(err); ok {
+    // 任意 volume 错误（VolumeError / VolumeNotFoundError / VolumePathNotFoundError）
+    fmt.Println(volErr.StatusCode, volErr.Message)
+}
+```
+
+### 超时与内容 API URL
+
+- 元数据操作（info / list / mkdir / remove）使用请求超时（默认 60s）。若通过 `WithHTTPClient` 传入了自定义 HTTP 客户端，则原样使用，由它自身的超时决定。
+- 缓冲式文件读写默认 1 小时（官方：`FILE_TIMEOUT_MS`）；与官方一致，连接级的 `WithRequestTimeout` 不影响文件操作，只有本次调用传入的 `WithRequestTimeout`（对应官方 `opts.requestTimeoutMs`）才会覆盖，例如 `vol.ReadFile(ctx, "a.txt", e2b.WithRequestTimeout(5*time.Minute))`。
+- `WriteFileStream` 没有客户端超时（与官方一致），可通过 `ctx` 取消。
+- `ReadFileStream` 以 `StreamIdleTimeout` 约束相邻数据块的间隔（默认为文件超时，即 1 小时，或本次调用传入的请求超时；`0` 关闭）；请求超时仅约束等待响应头的时间。计时器只在读取等待数据期间运行；触发时读取返回 `*VolumeStreamIdleTimeoutError`（`"Stream idle for <ms>ms"`，可用 `errors.As` 判断），可与调用方的 `ctx` 取消区分。
+- 内容 API 的 base URL 按官方顺序解析：`WithVolumeAPIURL` / `E2B_VOLUME_API_URL` → volume 位于自定义（BYOC）集群时为 `https://api.<volume domain>` → API URL。
+
+与官方 JS SDK 的差异：`ReadFile` 返回 `[]byte`（官方的 `format: "blob"` 在 Go 中没有对应形式；`text` / `bytes` 均对应 `ReadFile`，`stream` 对应 `ReadFileStream`），与官方 Python SDK 一致。
+
+> 平台说明（OpenKruise Agents）：仅当 controller 以 `--e2b-enable-volume-api` 启动时才提供 volume API；当前上游尚未提供 `/volumecontent` 路由、volume token 返回为空，sandbox 详情/列表也不会返回 `volumeMounts`，因此内容操作需要部署了这些能力的环境。在 Agents 上，`Connect` 和 `GetInfo` 只能按 volumeID 解析（传 name 会得到 `VolumeNotFoundError`），官方控制面则两者都接受。将卷挂载进 sandbox 在当前上游可用，但需要 CSI 模板；官方默认模板名（`code-interpreter`）在具体集群上可能不存在，需从 `GET /templates` 中选取。
 
 ---
 

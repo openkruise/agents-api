@@ -62,6 +62,28 @@ type ConnectionConfig struct {
 	// HTTPClient is a custom HTTP client to use for API requests.
 	// If nil, a default client with RequestTimeout will be created.
 	HTTPClient *http.Client
+	// VolumeAPIURL overrides the volume content API base URL (official:
+	// E2B_VOLUME_API_URL / opts.apiUrl). When empty, the content API is
+	// addressed at the domain returned by Volume create/connect if present,
+	// otherwise at the API URL (GetAPIURL).
+	VolumeAPIURL string
+	// VolumeStorageClass names the StorageClass used by VolumeApi.Create
+	// (Agents header x-e2b-kruise-volume-storage-class). Empty resolves the
+	// StorageClass annotated as the Agents default.
+	VolumeStorageClass string
+	// VolumeAccessMode is the PVC access mode used by VolumeApi.Create
+	// (Agents header x-e2b-kruise-volume-access-mode): ReadWriteOnce,
+	// ReadOnlyMany, ReadWriteMany or ReadWriteOncePod. Empty takes the
+	// StorageClass default.
+	VolumeAccessMode string
+	// VolumeSize is the PVC size used by VolumeApi.Create, as a Kubernetes
+	// quantity such as "10Gi" (Agents header x-e2b-kruise-volume-size).
+	// Empty takes the StorageClass default.
+	VolumeSize string
+	// VolumeWaitSuccessSeconds bounds how long VolumeApi.Create waits for the
+	// PVC to bind (Agents header x-e2b-kruise-volume-wait-success-seconds).
+	// Zero uses the server default.
+	VolumeWaitSuccessSeconds int
 
 	// apiClient is a lazily-initialized shared API client.
 	apiClient     *api.APIClient
@@ -92,6 +114,9 @@ func NewConnectionConfig(opts ...ConnectionConfigOption) *ConnectionConfig {
 	}
 	if protocol := os.Getenv("PROTOCOL"); protocol != "" {
 		config.Protocol = Protocol(protocol)
+	}
+	if volumeAPIURL := os.Getenv("E2B_VOLUME_API_URL"); volumeAPIURL != "" {
+		config.VolumeAPIURL = volumeAPIURL
 	}
 
 	// Apply options
@@ -179,6 +204,46 @@ func WithCodeInterpreterPort(port int) ConnectionConfigOption {
 func WithHTTPClient(httpClient *http.Client) ConnectionConfigOption {
 	return func(c *ConnectionConfig) {
 		c.HTTPClient = httpClient
+	}
+}
+
+// WithVolumeAPIURL overrides the volume content API base URL.
+func WithVolumeAPIURL(url string) ConnectionConfigOption {
+	return func(c *ConnectionConfig) {
+		c.VolumeAPIURL = url
+	}
+}
+
+// WithVolumeStorageClass sets the StorageClass for VolumeApi.Create (Agents
+// extension x-e2b-kruise-volume-storage-class). Empty resolves the default.
+func WithVolumeStorageClass(storageClass string) ConnectionConfigOption {
+	return func(c *ConnectionConfig) {
+		c.VolumeStorageClass = storageClass
+	}
+}
+
+// WithVolumeAccessMode sets the PVC access mode for VolumeApi.Create (Agents
+// extension x-e2b-kruise-volume-access-mode): ReadWriteOnce, ReadOnlyMany,
+// ReadWriteMany or ReadWriteOncePod. Empty takes the StorageClass default.
+func WithVolumeAccessMode(accessMode string) ConnectionConfigOption {
+	return func(c *ConnectionConfig) {
+		c.VolumeAccessMode = accessMode
+	}
+}
+
+// WithVolumeSize sets the PVC size for VolumeApi.Create as a Kubernetes
+// quantity such as "10Gi" (Agents extension x-e2b-kruise-volume-size).
+func WithVolumeSize(size string) ConnectionConfigOption {
+	return func(c *ConnectionConfig) {
+		c.VolumeSize = size
+	}
+}
+
+// WithVolumeWaitSuccessSeconds bounds how long VolumeApi.Create waits for the
+// PVC to bind (Agents extension x-e2b-kruise-volume-wait-success-seconds).
+func WithVolumeWaitSuccessSeconds(seconds int) ConnectionConfigOption {
+	return func(c *ConnectionConfig) {
+		c.VolumeWaitSuccessSeconds = seconds
 	}
 }
 
@@ -307,4 +372,37 @@ func (c *ConnectionConfig) NewAPIClient() *api.APIClient {
 		c.apiClient = api.NewAPIClient(cfg)
 	})
 	return c.apiClient
+}
+
+// withOptions returns a copy of c with the given options applied, for
+// per-call connection overrides. The shared OpenAPI client is not carried
+// over, so overrides never leak into the base config.
+func (c *ConnectionConfig) withOptions(opts ...ConnectionConfigOption) *ConnectionConfig {
+	if len(opts) == 0 {
+		return c
+	}
+	derived := &ConnectionConfig{
+		APIKey:                   c.APIKey,
+		AccessToken:              c.AccessToken,
+		Domain:                   c.Domain,
+		Scheme:                   c.Scheme,
+		Protocol:                 c.Protocol,
+		APIURL:                   c.APIURL,
+		SandboxBaseURL:           c.SandboxBaseURL,
+		Debug:                    c.Debug,
+		RequestTimeout:           c.RequestTimeout,
+		RuntimePort:              c.RuntimePort,
+		CodeInterpreterPort:      c.CodeInterpreterPort,
+		Headers:                  c.Headers,
+		HTTPClient:               c.HTTPClient,
+		VolumeAPIURL:             c.VolumeAPIURL,
+		VolumeStorageClass:       c.VolumeStorageClass,
+		VolumeAccessMode:         c.VolumeAccessMode,
+		VolumeSize:               c.VolumeSize,
+		VolumeWaitSuccessSeconds: c.VolumeWaitSuccessSeconds,
+	}
+	for _, opt := range opts {
+		opt(derived)
+	}
+	return derived
 }

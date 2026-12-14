@@ -21,6 +21,8 @@ e2b/
 ├── api/                              #   OpenAPI-generated REST client (sandbox management)
 ├── sandbox.go                        #   Sandbox struct: Create / Connect / Pause / Kill
 ├── sandbox_api.go                    #   Low-level REST client (SandboxApi): List / GetInfo / Kill / ...
+├── volume.go                         #   VolumeApi (Create / Connect / List / Destroy) + Volume content operations
+├── errors.go                         #   Typed errors: AuthenticationError / RateLimitError / VolumeError / ...
 └── config.go                         #   ConnectionConfig: Protocol / Scheme / Domain / API URL
 ```
 
@@ -107,6 +109,7 @@ Applied via `e2b.NewConnectionConfig(opts...)` or embedded in `Create/Connect` w
 | `WithProtocol(p Protocol)`            | Routing protocol, defaults to `ProtocolNative`                 |
 | `WithAPIURL(url string)`              | **Highest priority**: directly overrides API base URL          |
 | `WithSandboxBaseURL(url string)`      | **Highest priority**: directly overrides sandbox envd base URL |
+| `WithVolumeAPIURL(url string)`       | Base URL of the volume content API (`E2B_VOLUME_API_URL`); defaults to `https://api.<volume domain>` (BYOC) or the API URL |
 | `WithCodeInterpreterPort(port int)`   | Code interpreter port, defaults to `49999`                     |
 | `WithRequestTimeout(d time.Duration)` | Timeout for single requests (list/kill/sendInput); also limits how long Start/ConnectToProcess wait for a command to start. Default 60s. 0 disables single-request timeouts — the wait for a command to start then still falls back to the 60s default |
 | `WithHTTPClient(client *http.Client)` | Custom HTTP client for API requests                            |
@@ -167,6 +170,7 @@ e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
 | `WithEnvVars(map)`           | Environment variables injected into sandbox |
 | `WithAutoPause(bool)`        | Enable auto-pause                           |
 | `WithSecure(bool)`           | Enable secure mode                          |
+| `WithVolumeMounts([]api.SandboxVolumeMount)` | Mount volumes into the sandbox, see [Volumes](#volumes-volumeapi--volume) |
 
 ### Sandbox Instance Methods
 
@@ -266,6 +270,157 @@ for {
 
 fmt.Printf("Total: %d sandboxes\n", len(allSandboxes))
 ```
+
+---
+
+## Volumes (VolumeApi / Volume)
+
+Volumes are persistent filesystems that can be mounted into sandboxes. The API follows the official E2B SDK's `Volume`: `VolumeApi` manages the volume lifecycle on the control plane, and a `Volume` instance operates on the volume content through the volume content API — no running sandbox is needed for content operations.
+
+Full example: [examples/volume-example](../examples/volume-example) (create → content operations → mount into a sandbox and verify → reconnect → destroy; `-keep` leaves the volume and sandbox running). Mounting one volume several times with different subPaths: [examples/volume-subpath-example](../examples/volume-subpath-example).
+
+```go
+volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(
+	e2b.WithAPIKey("xxx"),
+	e2b.WithDomain("example.com"),
+))
+
+// Create a volume and write a file into it
+vol, err := volApi.Create(ctx, "my-vol")
+if _, err := vol.WriteFile(ctx, "data/hello.txt", []byte("Hello, volume!")); err != nil {
+	log.Fatal(err)
+}
+
+// Mount it into a new sandbox at /mnt/my-data
+sb, err := e2b.Create(ctx, "code-interpreter",
+	e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
+	e2b.WithVolumeMounts([]api.SandboxVolumeMount{{Name: vol.Name, Path: "/mnt/my-data"}}),
+)
+```
+
+### Mounting one volume several times with a subPath (Agents)
+
+`SandboxVolumeMount` carries a name and a path only, like the official SDK. On Agents the same volume can additionally be mounted at several paths, each exposing a `subPath` of it (or the whole volume), through the CSI mount metadata `e2b.agents.kruise.io/csi-volume-config`: a JSON array of `CSIMountConfig` whose `pvName` is the volume ID. The server merges each `subPath` into the volume's CSI path, so the mounts are views into the same volume. A mount path that also appears in `WithVolumeMounts` is served by this config, not by the `volumeMount`.
+
+```go
+import agentsv1alpha1 "github.com/openkruise/agents-api/agents/v1alpha1"
+
+csiMounts := []agentsv1alpha1.CSIMountConfig{
+	{PvName: vol.VolumeID, MountPath: "/mnt/my-vol/whole"},
+	{PvName: vol.VolumeID, MountPath: "/mnt/my-vol/data", SubPath: "data"},
+}
+raw, _ := json.Marshal(csiMounts)
+metadata := map[string]string{agentsv1alpha1.AnnotationCSIVolumeConfig: string(raw)}
+
+sb, err := e2b.Create(ctx, "code-interpreter",
+	e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
+	e2b.WithMetadata(metadata),
+)
+```
+
+### VolumeApi
+
+Every method accepts per-call `ConnectionConfigOption` overrides (`opts ...ConnectionConfigOption`), the counterpart of the official per-call connection opts.
+
+| Method                                                      | Description                                                                                   |
+|-------------------------------------------------------------|-----------------------------------------------------------------------------------------------|
+| `Create(ctx, name, opts...) (*Volume, error)`               | Create a volume (official: `Volume.create`); accepts the Agents storage options below |
+| `Connect(ctx, volumeID, opts...) (*Volume, error)`          | Connect to an existing volume by ID, through the Agents `POST /volumes/connect` route (official: `Volume.connect`); 404 returns `*VolumeNotFoundError` |
+| `GetInfo(ctx, volumeID, opts...) (*VolumeAndToken, error)`  | Volume info + token; 404 returns `*VolumeNotFoundError` (official: `Volume.getInfo`)            |
+| `List(ctx, opts...) ([]VolumeInfo, error)`                  | List all volumes; a missing body yields an empty list (official: `Volume.list`)                 |
+| `Destroy(ctx, volumeID, opts...) (bool, error)`             | Delete a volume; returns `false, nil` when it does not exist (official: `Volume.destroy`)       |
+
+Agents storage options for `Create` (the `x-e2b-kruise-volume-*` extension headers; each one left out takes the server-side StorageClass default):
+
+| Option                                        | Header                                     | Meaning                                                        |
+|-----------------------------------------------|--------------------------------------------|----------------------------------------------------------------|
+| `WithVolumeStorageClass(name)`                | `x-e2b-kruise-volume-storage-class`        | StorageClass to use; empty resolves the Agents default class   |
+| `WithVolumeAccessMode(mode)`                  | `x-e2b-kruise-volume-access-mode`          | `ReadWriteOnce`, `ReadOnlyMany`, `ReadWriteMany`, `ReadWriteOncePod` |
+| `WithVolumeSize(size)`                        | `x-e2b-kruise-volume-size`                 | PVC size as a Kubernetes quantity, e.g. `"10Gi"`              |
+| `WithVolumeWaitSuccessSeconds(seconds)`       | `x-e2b-kruise-volume-wait-success-seconds` | How long to wait for the PVC to bind; 0 uses the server default |
+
+```go
+vol, err := volApi.Create(ctx, "my-volume",
+	e2b.WithVolumeStorageClass("standard"), e2b.WithVolumeAccessMode("ReadWriteMany"), e2b.WithVolumeSize("10Gi"))
+```
+
+`Volume` holds `VolumeID`, `Name`, `Token`, `Domain` (BYOC content host) and is also constructible locally with `NewVolume(volumeID, name, token, domain string, config *ConnectionConfig)` — the official `new Volume(...)` constructor, without an API call.
+
+### Volume Content Methods
+
+| Method                                                                                             | Description                                                                              |
+|----------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------|
+| `GetInfo(ctx, path, opts...) (*VolumeEntryStat, error)`                                            | File/directory info; 404 returns `*VolumePathNotFoundError`                              |
+| `Exists(ctx, path, opts...) (bool, error)`                                                        | Whether the path exists; `false, nil` when missing                                       |
+| `List(ctx, path, depth, opts...) ([]VolumeEntryStat, error)`                                      | List a directory; `depth` 0 leaves the recursion depth to the server (default 1)         |
+| `MakeDir(ctx, path, opts *VolumeWriteOpts, cfgOpts...) (*VolumeEntryStat, error)`                  | Create a directory; `Force` creates missing parents                                      |
+| `UpdateMetadata(ctx, path, metadata VolumeMetadataOpts, opts...) (*VolumeEntryStat, error)`       | Update uid / gid / mode                                                                  |
+| `Remove(ctx, path, opts...) error`                                                                | Delete a file or directory; a missing path is `*VolumePathNotFoundError`                 |
+| `ReadFile(ctx, path, opts...) ([]byte, error)`                                                    | Read a file into memory; an empty file yields an empty slice                             |
+| `ReadFileStream(ctx, path, opts *VolumeReadOpts, cfgOpts...) (io.ReadCloser, error)`              | Stream a file; the caller must `Close` the reader                                        |
+| `WriteFile(ctx, path, data []byte, opts *VolumeWriteOpts, cfgOpts...) (*VolumeEntryStat, error)`  | Write bytes; an existing file is overwritten only when `Force` is set                    |
+| `WriteFileStream(ctx, path, data io.Reader, opts *VolumeWriteOpts, cfgOpts...) (*VolumeEntryStat, error)` | Stream bytes without buffering them in memory                                       |
+
+Options mirror the official `VolumeWriteOpts` / `VolumeMetadataOpts` / `VolumeReadOpts` (nil fields are not sent):
+
+```go
+type VolumeMetadataOpts struct {
+    UID  *uint32
+    GID  *uint32
+    Mode *uint32
+}
+
+type VolumeWriteOpts struct {
+    VolumeMetadataOpts
+    Force *bool // MakeDir: create missing parents; WriteFile: overwrite an existing file
+}
+
+type VolumeReadOpts struct {
+    StreamIdleTimeout *time.Duration // ReadFileStream: fail when no chunk arrives within this window; nil = file timeout (1 hour, or the request timeout passed to the call), 0 = disabled
+}
+```
+
+`VolumeEntryStat` carries `Name`, `Type` (`VolumeFileTypeFile` / `VolumeFileTypeDirectory` / `VolumeFileTypeSymlink`), `Path`, `Size`, `Mode`, `UID`, `GID`, `Atime`, `Mtime`, `Ctime` and the symlink `Target`.
+
+### Errors
+
+Volume failures are returned as typed errors, following the official error hierarchy:
+
+| HTTP            | Error type                                       |
+|-----------------|--------------------------------------------------|
+| 401             | `*AuthenticationError`                           |
+| 429             | `*RateLimitError`                                |
+| 503             | `*ServiceBusyError`                              |
+| 404 on a volume | `*VolumeNotFoundError` (embeds `VolumeError`)     |
+| 404 on a path   | `*VolumePathNotFoundError` (embeds `VolumeError`) |
+| other           | `*VolumeError{StatusCode, Message}`              |
+
+The message is the body's `message` field, falling back to the status text (`"<status>: <message>"` for `VolumeError`). Use `e2b.AsVolumeError(err)` to unwrap the embedded `VolumeError`:
+
+```go
+if _, err := vol.GetInfo(ctx, "missing.txt"); err != nil {
+    var pathErr *e2b.VolumePathNotFoundError
+    if errors.As(err, &pathErr) {
+        // path does not exist
+    }
+}
+if volErr, ok := e2b.AsVolumeError(err); ok {
+    // any volume error (VolumeError / VolumeNotFoundError / VolumePathNotFoundError)
+    fmt.Println(volErr.StatusCode, volErr.Message)
+}
+```
+
+### Timeouts and Content API URL
+
+- Metadata operations (info / list / mkdir / remove) use the request timeout (default 60s). A custom `WithHTTPClient` client is used as is for them, so its own timeouts apply.
+- Buffered file read/write default to 1 hour (official: `FILE_TIMEOUT_MS`). Like the official SDK, the connection-wide `WithRequestTimeout` does not apply to file requests; only a timeout passed to the call itself (official: `opts.requestTimeoutMs`) overrides it, e.g. `vol.ReadFile(ctx, "a.txt", e2b.WithRequestTimeout(5*time.Minute))`.
+- `WriteFileStream` carries no client-side timeout (official behaviour) — cancel it through `ctx`.
+- `ReadFileStream` is bounded per chunk by `StreamIdleTimeout` (default: the file timeout, i.e. 1 hour or the request timeout passed to the call; `0` disables it); the request timeout only bounds the wait for the response headers. The timer only runs while a read waits for data; when it fires the read fails with a `*VolumeStreamIdleTimeoutError` (`"Stream idle for <ms>ms"`, `errors.As`), distinguishable from a caller-side `ctx` cancellation.
+- The content API base URL is resolved in the official order: `WithVolumeAPIURL` / `E2B_VOLUME_API_URL` → `https://api.<volume domain>` when the volume lives on a custom (BYOC) cluster → the API URL.
+
+Differences from the official JS SDK: `ReadFile` returns `[]byte` (the official `format: "blob"` has no Go counterpart; `text` / `bytes` both map to `ReadFile`, `stream` to `ReadFileStream`), the same as the official Python SDK.
+
+> Platform note (OpenKruise Agents): the volume API is served only when the controller runs with `--e2b-enable-volume-api`; the current upstream does not serve the `/volumecontent` routes, returns an empty volume token, and does not return `volumeMounts` in sandbox detail/list responses, so content operations need a deployment that provides them. On Agents, `Connect` and `GetInfo` only resolve a volume by its ID (a name yields `VolumeNotFoundError`), whereas the official control plane accepts either. Mounting volumes into sandboxes works on the current upstream but needs a CSI-enabled template; the official default template name (`code-interpreter`) may not exist on a given cluster, so pick one from `GET /templates`.
 
 ---
 

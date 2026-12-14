@@ -147,7 +147,8 @@ func Create(ctx context.Context, template string, opts ...SandboxOption) (*Sandb
 
 	resp, err := api.CreateSandbox(ctx, createOpts)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create sandbox: %w", err)
+		// CreateSandbox already prefixes its errors ("failed to create sandbox: ...").
+		return nil, err
 	}
 
 	sb := newSandbox(config, api, resp.SandboxID, resp.EnvdAccessToken, resp.TemplateID, resp.EnvdVersion)
