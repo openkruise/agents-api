@@ -97,21 +97,25 @@ public class SecurityProfileSpec implements io.fabric8.kubernetes.api.model.Kube
 
     /**
      * TCPRules authorizes forwarding destinations at the egress gateway.
-     * Applicable profiles contribute rules in the same priority order as Rules.
-     * Evaluation proceeds as follows:
+     * Evaluate profiles in priority order. Within each profile, evaluate
+     * applicable application Rules before TCPRules. HTTP Block, Proxy and
+     * Bypass and explicit TLS Passthrough and Deny skip remaining TCPRules.
+     * Header and token changes alone allow evaluation to continue. The first
+     * matching TCP rule ends evaluation across profiles. If no profile makes
+     * a decision, the default is allow.
      *
-     * 1. Evaluate application Rules when the protocol permits. HTTP Bypass or
-     *    Block and explicit TLS Passthrough or Deny are terminal and skip TCPRules.
-     * 2. Otherwise, evaluate TCPRules in order. The first matching rule's Allow
-     *    or Deny ends TCP evaluation across all applicable profiles.
-     * 3. If no TCP rule matches, including when the chain is empty, allow.
+     * HTTP Proxy and TLS Passthrough with Proxy skip remaining TCPRules for
+     * both the origin and proxy. Earlier terminal denials still stand.
+     * Independent gateway restrictions and sandbox TrafficPolicy still apply.
      *
-     * HTTP uses the resolved forwarding IP and port. Unmatched TLS (including
-     * missing SNI), raw TCP, and sniffing timeouts use the original destination.
-     * TLS termination followed by non-HTTP traffic also uses the original
-     * destination. Non-terminal HTTP actions, such as header or token changes,
-     * do not skip TCPRules. TrafficPolicy remains independently enforced at the
-     * sandbox side, including ingress and UDP; TCPRules does not replace it.
+     * The native gateway rejects inspected TLS with missing or malformed SNI
+     * and closes connections on protocol detection timeout. Raw TCP and
+     * unmatched TLS with valid SNI use the original destination.
+     * HTTP requests forwarded without an upstream proxy, including those
+     * after gateway TLS termination, use the resolved forwarding IP and port.
+     * For non-HTTP traffic after TLS termination, the gateway resolves the
+     * outer SNI and checks the resulting IP and original port against TCPRules.
+     * A statically configured endpoint keeps its original address.
      * For example, in an IPv4 deployment:
      *
      *     tcpRules:
@@ -126,7 +130,7 @@ public class SecurityProfileSpec implements io.fabric8.kubernetes.api.model.Kube
      *       action: Deny
      */
     @com.fasterxml.jackson.annotation.JsonProperty("tcpRules")
-    @com.fasterxml.jackson.annotation.JsonPropertyDescription("TCPRules authorizes forwarding destinations at the egress gateway.\nApplicable profiles contribute rules in the same priority order as Rules.\nEvaluation proceeds as follows:\n\n1. Evaluate application Rules when the protocol permits. HTTP Bypass or\n   Block and explicit TLS Passthrough or Deny are terminal and skip TCPRules.\n2. Otherwise, evaluate TCPRules in order. The first matching rule's Allow\n   or Deny ends TCP evaluation across all applicable profiles.\n3. If no TCP rule matches, including when the chain is empty, allow.\n\nHTTP uses the resolved forwarding IP and port. Unmatched TLS (including\nmissing SNI), raw TCP, and sniffing timeouts use the original destination.\nTLS termination followed by non-HTTP traffic also uses the original\ndestination. Non-terminal HTTP actions, such as header or token changes,\ndo not skip TCPRules. TrafficPolicy remains independently enforced at the\nsandbox side, including ingress and UDP; TCPRules does not replace it.\nFor example, in an IPv4 deployment:\n\n    tcpRules:\n    - name: allow-database\n      match:\n      - cidrs: [\"10.20.0.0/16\"]\n        ports: [5432]\n      action: Allow\n    - name: deny-other-ipv4\n      match:\n      - cidrs: [\"0.0.0.0/0\"]\n      action: Deny")
+    @com.fasterxml.jackson.annotation.JsonPropertyDescription("TCPRules authorizes forwarding destinations at the egress gateway.\nEvaluate profiles in priority order. Within each profile, evaluate\napplicable application Rules before TCPRules. HTTP Block, Proxy and\nBypass and explicit TLS Passthrough and Deny skip remaining TCPRules.\nHeader and token changes alone allow evaluation to continue. The first\nmatching TCP rule ends evaluation across profiles. If no profile makes\na decision, the default is allow.\n\nHTTP Proxy and TLS Passthrough with Proxy skip remaining TCPRules for\nboth the origin and proxy. Earlier terminal denials still stand.\nIndependent gateway restrictions and sandbox TrafficPolicy still apply.\n\nThe native gateway rejects inspected TLS with missing or malformed SNI\nand closes connections on protocol detection timeout. Raw TCP and\nunmatched TLS with valid SNI use the original destination.\nHTTP requests forwarded without an upstream proxy, including those\nafter gateway TLS termination, use the resolved forwarding IP and port.\nFor non-HTTP traffic after TLS termination, the gateway resolves the\nouter SNI and checks the resulting IP and original port against TCPRules.\nA statically configured endpoint keeps its original address.\nFor example, in an IPv4 deployment:\n\n    tcpRules:\n    - name: allow-database\n      match:\n      - cidrs: [\"10.20.0.0/16\"]\n        ports: [5432]\n      action: Allow\n    - name: deny-other-ipv4\n      match:\n      - cidrs: [\"0.0.0.0/0\"]\n      action: Deny")
     @com.fasterxml.jackson.annotation.JsonSetter(nulls = com.fasterxml.jackson.annotation.Nulls.SKIP)
     private java.util.List<io.openkruise.agents.client.v2.models.securityprofilespec.TcpRules> tcpRules;
 
