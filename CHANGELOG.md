@@ -50,6 +50,34 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
 
 ### Added
 
+- Go: E2B Volume support in the `e2b` package (`e2b/volume.go`,
+  `e2b/errors.go`). The public shape follows the official E2B JS SDK;
+  where the OpenKruise Agents control plane differs, the SDK follows
+  Agents.
+  - `VolumeApi` — control plane: `Create`, `Connect`, `GetInfo`, `List`,
+    `Destroy`. Every method accepts per-call `ConnectionConfigOption`s.
+    `Connect` uses the Agents-specific `POST /volumes/connect` route (the
+    official API has no such route) and returns a `*Volume`;
+    `GetInfo` returns the raw `*VolumeAndToken`. Both, like `Destroy`,
+    resolve a volume by its `volumeID` (not by name).
+  - `Volume` content operations: `GetInfo`, `Exists`, `List`, `MakeDir`,
+    `UpdateMetadata`, `Remove`, `ReadFile`, `ReadFileStream`, `WriteFile`,
+    `WriteFileStream`. `VolumeApi.List` returns `[]VolumeInfo` and yields an
+    empty slice when the server reports no volumes.
+  - Errors: `VolumeError` (with `StatusCode` and `Message`; 401/429/503
+    map to the shared `AuthenticationError`/`RateLimitError`/
+    `ServiceBusyError`), `VolumeNotFoundError`, `VolumePathNotFoundError`.
+  - Storage options for `Create`: `WithVolumeStorageClass`,
+    `WithVolumeAccessMode`, `WithVolumeSize`, `WithVolumeWaitSuccessSeconds`,
+    sent as the Agents `x-e2b-kruise-volume-*` headers; unset options are
+    omitted so the server defaults apply.
+  - Two runnable examples: `examples/volume-example` (create → mount into
+    a sandbox → read/write → reconnect by ID → destroy) and
+    `examples/volume-subpath-example` (the same volume mounted three times
+    through different subPaths). Both pick a CSI-enabled template from
+    `GET /templates` when `E2B_TEMPLATE` is unset, since volume mounts
+    need one and the official default template name may not exist on a
+    given Agents cluster.
 - Java: the first behavior test suite for the command paths
   (`CommandsTest`, runtime/java and its embedded copy in e2b/java). An
   in-process mock envd speaking the same Connect Protocol wire format as

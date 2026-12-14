@@ -151,9 +151,12 @@ func main() {
 
 	// ========== 6. Read everything back through the whole-volume mount ==========
 	// Both files must show up below the whole-volume mount, inside the "data"
-	// and "logs" directories: the subPath mounts are the same volume.
+	// and "logs" directories: the subPath mounts are the same volume. The
+	// mount point is a symlink, so find gets -H to follow it; without that it
+	// would list nothing. The subPath directories did not exist beforehand:
+	// the storage driver creates them on demand.
 	fmt.Printf("\n[3] Listing the whole volume through %s (expects data/hello.txt and logs/app.log)\n", mountWhole)
-	runInSandbox(ctx, sb, fmt.Sprintf("find %s -type f | sort", mountWhole))
+	runInSandbox(ctx, sb, fmt.Sprintf("find -H %s -type f | sort", mountWhole))
 
 	fmt.Printf("\n[4] Reading data/hello.txt through %s\n", mountWhole)
 	runInSandbox(ctx, sb, fmt.Sprintf("cat %s/data/hello.txt", mountWhole))
