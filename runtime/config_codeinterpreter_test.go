@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -51,7 +52,13 @@ func TestCodeInterpreterHeadersInvalidPortFallback(t *testing.T) {
 // unified, and the code-interpreter port is the single value on interpreter
 // requests.
 func TestSandboxHeadersUnifyHeaderNameCase(t *testing.T) {
-	cfg := NewConfig(WithHeaders(map[string]string{"E2b-Sandbox-Port": "1234", "X-Custom": "c"}))
+	cfg := NewConfig(WithHeaders(map[string]string{
+		"E2b-Sandbox-Port": "1234",
+		"X-Custom":         "c",
+		"authorization":    "Bearer custom",
+		"x-api-key":        "custom-key",
+		"X-Access-Token":   "custom-token",
+	}))
 
 	envd := cfg.SandboxHeaders("sbx")
 	// On runtime requests the custom port still wins, like any other header.
@@ -64,6 +71,26 @@ func TestSandboxHeadersUnifyHeaderNameCase(t *testing.T) {
 	if got := envd["x-custom"]; got != "c" {
 		t.Errorf("x-custom = %q, want c", got)
 	}
+	// A custom header replaces the built-in one whatever its case, so each
+	// authentication header is sent exactly once, with the custom value.
+	for header, want := range map[string]string{
+		"authorization":  "Bearer custom",
+		"x-api-key":      "custom-key",
+		"x-access-token": "custom-token",
+	} {
+		n := 0
+		for k, v := range envd {
+			if strings.EqualFold(k, header) {
+				n++
+				if v != want {
+					t.Errorf("%s = %q, want the custom value %q", k, v, want)
+				}
+			}
+		}
+		if n != 1 {
+			t.Errorf("%s appears %d times in %v, want exactly one entry", header, n, envd)
+		}
+	}
 
 	interpreter := cfg.CodeInterpreterHeaders("sbx")
 	if got := interpreter["e2b-sandbox-port"]; got != "49999" {
@@ -71,6 +98,18 @@ func TestSandboxHeadersUnifyHeaderNameCase(t *testing.T) {
 	}
 	if len(interpreter) != len(envd) {
 		t.Errorf("interpreter headers %v differ in size from runtime headers %v", interpreter, envd)
+	}
+
+	// A map assigned to Config.Headers directly may hold one name in two
+	// spellings; like on the volume control plane, the spelling that sorts
+	// last wins, on every call.
+	direct := NewConfig()
+	direct.Headers = map[string]string{"X-Custom": "upper", "x-custom": "lower"}
+	for i := 0; i < 50; i++ {
+		headers := direct.SandboxHeaders("sbx")
+		if n, got := len(headers), headers["x-custom"]; n != 4 || got != "lower" {
+			t.Fatalf("call %d: headers = %v, want 4 entries with x-custom lower", i, headers)
+		}
 	}
 }
 

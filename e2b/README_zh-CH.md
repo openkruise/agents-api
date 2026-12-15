@@ -336,7 +336,7 @@ sb, err := e2b.Create(ctx, "code-interpreter",
 | `x-e2b-kruise-volume-storage-class`                | 使用的 StorageClass；留空则解析 Agents 标记的默认类（不是 Kubernetes 默认类） |
 | `x-e2b-kruise-volume-access-mode`                  | `ReadWriteOnce`、`ReadOnlyMany`、`ReadWriteMany`、`ReadWriteOncePod` |
 | `x-e2b-kruise-volume-size`                         | PVC 容量，Kubernetes quantity 格式，如 `"10Gi"`             |
-| `x-e2b-kruise-volume-wait-success-seconds`         | 等待 PVC 绑定的秒数；0 使用服务端默认值                      |
+| `x-e2b-kruise-volume-wait-success-seconds`         | 等待 PVC 绑定的秒数；0 或负数使用服务端默认的 60 秒。`Create` 的客户端超时会加上服务端实际采用的等待时间（默认 60 秒），不会在服务端返回前放弃 |
 
 ```go
 vol, err := volApi.Create(ctx, "my-volume", e2b.WithHeaders(map[string]string{

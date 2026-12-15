@@ -9,7 +9,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 )
 
 var errVolumeResponseDataMissing = errors.New("response data is missing")
@@ -60,11 +62,16 @@ func NewVolumeApi(config *ConnectionConfig) *VolumeApi {
 // -wait-success-seconds. A header left out is filled only from the
 // StorageClass annotations e2b.agents.kruise.io/default-volume-size and
 // e2b.agents.kruise.io/default-volume-access-mode; the access mode is
-// required, so omitting it without the annotation fails with 400.
+// required, so omitting it without the annotation fails with 400. The
+// server may wait for the PVC to bind, following the server's own resolution
+// (60s by default, the x-e2b-kruise-volume-wait-success-seconds header when
+// positive); the client timeout of this call covers that wait on top of the
+// request timeout, since a client that gives up earlier never learns the
+// volume ID and the PVC cannot be cleaned up by the caller.
 func (a *VolumeApi) Create(ctx context.Context, name string, opts ...ConnectionConfigOption) (*Volume, error) {
 	cfg := a.config.withOptions(opts...)
 	var info VolumeAndToken
-	resp, err := volumeAPIRequest(ctx, cfg, http.MethodPost, "/volumes", map[string]string{"name": name}, &info)
+	resp, err := volumeAPIRequest(ctx, cfg, cfg.volumeCreateClient(), http.MethodPost, "/volumes", map[string]string{"name": name}, &info)
 	if err := volumeControlResult(resp, err, nil); err != nil {
 		return nil, err
 	}
@@ -95,7 +102,7 @@ func (a *VolumeApi) GetInfo(ctx context.Context, volumeID string, opts ...Connec
 func volumeGetInfo(ctx context.Context, cfg *ConnectionConfig, volumeID string) (*VolumeAndToken, error) {
 	notFound := &VolumeNotFoundError{VolumeError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("Volume %s not found", volumeID)}}
 	var info VolumeAndToken
-	resp, err := volumeAPIRequest(ctx, cfg, http.MethodGet, "/volumes/"+url.PathEscape(volumeID), nil, &info)
+	resp, err := volumeAPIRequest(ctx, cfg, cfg.volumeMetadataClient(), http.MethodGet, "/volumes/"+url.PathEscape(volumeID), nil, &info)
 	if err := volumeControlResult(resp, err, notFound); err != nil {
 		return nil, err
 	}
@@ -107,7 +114,7 @@ func volumeGetInfo(ctx context.Context, cfg *ConnectionConfig, volumeID string) 
 func (a *VolumeApi) List(ctx context.Context, opts ...ConnectionConfigOption) ([]VolumeInfo, error) {
 	cfg := a.config.withOptions(opts...)
 	var items []VolumeInfo
-	resp, err := volumeAPIRequest(ctx, cfg, http.MethodGet, "/volumes", nil, &items)
+	resp, err := volumeAPIRequest(ctx, cfg, cfg.volumeMetadataClient(), http.MethodGet, "/volumes", nil, &items)
 	if resp != nil && volumeStatusOK(resp) && errors.Is(err, errVolumeResponseDataMissing) {
 		// An empty 2xx body (200, 202, 204, ...) is an empty list, not an error.
 		return []VolumeInfo{}, nil
@@ -125,7 +132,7 @@ func (a *VolumeApi) List(ctx context.Context, opts ...ConnectionConfigOption) ([
 // the volume does not exist, and an error for other failures.
 func (a *VolumeApi) Destroy(ctx context.Context, volumeID string, opts ...ConnectionConfigOption) (bool, error) {
 	cfg := a.config.withOptions(opts...)
-	resp, err := volumeAPIRequest(ctx, cfg, http.MethodDelete, "/volumes/"+url.PathEscape(volumeID), nil, nil)
+	resp, err := volumeAPIRequest(ctx, cfg, cfg.volumeMetadataClient(), http.MethodDelete, "/volumes/"+url.PathEscape(volumeID), nil, nil)
 	if resp != nil && resp.StatusCode == http.StatusNotFound {
 		// Official: destroy resolves to false for a missing volume.
 		resp.Body.Close()
@@ -146,7 +153,7 @@ func (a *VolumeApi) Destroy(ctx context.Context, volumeID string, opts ...Connec
 // open, for volumeControlResult to map; a 2xx body is consumed and closed
 // here. The configured headers are applied first and the authentication
 // headers last, so that no user-supplied header can override them.
-func volumeAPIRequest(ctx context.Context, cfg *ConnectionConfig, method, path string, body, out any) (*http.Response, error) {
+func volumeAPIRequest(ctx context.Context, cfg *ConnectionConfig, client *http.Client, method, path string, body, out any) (*http.Response, error) {
 	var payload io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -168,7 +175,7 @@ func volumeAPIRequest(ctx context.Context, cfg *ConnectionConfig, method, path s
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := cfg.volumeMetadataClient().Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -244,6 +251,43 @@ func (c *ConnectionConfig) volumeMetadataClient() *http.Client {
 		return c.HTTPClient
 	}
 	return &http.Client{Timeout: c.RequestTimeout}
+}
+
+// volumeCreateClient returns the client for Create: the request timeout plus
+// the time the server may wait for the PVC to bind, so the client outlives
+// the server-side wait and still has the request timeout for the rest of the
+// call. A custom HTTPClient is used untouched, like for the other requests.
+func (c *ConnectionConfig) volumeCreateClient() *http.Client {
+	if c.HTTPClient != nil {
+		return c.HTTPClient
+	}
+	return &http.Client{Timeout: c.RequestTimeout + time.Duration(c.volumeWaitSeconds())*time.Second}
+}
+
+// volumeDefaultWaitSeconds is the time the Agents server waits for a PVC to
+// bind when x-e2b-kruise-volume-wait-success-seconds is omitted or not
+// positive (consts.DefaultWaitBoundPVCTimeout on the server).
+const volumeDefaultWaitSeconds = 60
+
+// volumeWaitSeconds returns the time the server waits for the PVC to bind
+// for this configuration, following the server's own resolution: a positive
+// x-e2b-kruise-volume-wait-success-seconds as given, otherwise the server
+// default of 60s. A value the server rejects (not a number) is answered
+// with 400 before any wait, so it adds nothing.
+func (c *ConnectionConfig) volumeWaitSeconds() int {
+	for k, v := range canonicalHeaders(c.Headers) {
+		if k == "X-E2b-Kruise-Volume-Wait-Success-Seconds" {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				return 0
+			}
+			if n > 0 {
+				return n
+			}
+			break
+		}
+	}
+	return volumeDefaultWaitSeconds
 }
 
 // volumeApplyHeaders sets the configured headers on the request under

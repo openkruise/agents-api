@@ -343,7 +343,7 @@ Agents storage options for `Create` are passed as the raw `x-e2b-kruise-volume-*
 | `x-e2b-kruise-volume-storage-class`                | StorageClass to use; empty resolves the class Agents marks as default (not the Kubernetes default class) |
 | `x-e2b-kruise-volume-access-mode`                  | `ReadWriteOnce`, `ReadOnlyMany`, `ReadWriteMany`, `ReadWriteOncePod`   |
 | `x-e2b-kruise-volume-size`                         | PVC size as a Kubernetes quantity, e.g. `"10Gi"`                       |
-| `x-e2b-kruise-volume-wait-success-seconds`         | How long to wait for the PVC to bind; 0 uses the server default         |
+| `x-e2b-kruise-volume-wait-success-seconds`         | How long to wait for the PVC to bind; 0 or a negative value uses the server default of 60s. The client timeout of `Create` is extended by the wait the server applies (60s by default), so the call does not give up before the server answers |
 
 ```go
 vol, err := volApi.Create(ctx, "my-volume", e2b.WithHeaders(map[string]string{

@@ -415,6 +415,38 @@ func TestWithHeaders(t *testing.T) {
 	}
 }
 
+// The Create timeout covers the server-side PVC wait on top of the request
+// timeout, following the server's own resolution: 60s when the wait header is
+// omitted or not positive, the header value when positive, nothing when the
+// server rejects the value before waiting.
+func TestVolumeApiCreateTimeoutCoversWait(t *testing.T) {
+	cfg, mux := newVolumeTestServer(t)
+	mux.HandleFunc("/volumes", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		respondJSON(t, w, http.StatusCreated, `{"volumeID":"vol-1","name":"v"}`)
+	})
+	short := NewConnectionConfig(WithAPIKey("test-key"), WithAPIURL(cfg.GetAPIURL()), WithRequestTimeout(100*time.Millisecond))
+
+	// Omitted or not positive: the server waits its default 60s, so does the client.
+	for _, value := range []string{"", "0", "-5"} {
+		opts := []ConnectionConfigOption{}
+		if value != "" {
+			opts = append(opts, WithHeaders(map[string]string{"x-e2b-kruise-volume-wait-success-seconds": value}))
+		}
+		if _, err := NewVolumeApi(short).Create(context.Background(), "v", opts...); err != nil {
+			t.Errorf("Create with wait header %q: %v", value, err)
+		}
+	}
+	if _, err := NewVolumeApi(short).Create(context.Background(), "v", WithHeaders(map[string]string{"x-e2b-kruise-volume-wait-success-seconds": "1"})); err != nil {
+		t.Errorf("Create with a 1s wait: %v", err)
+	}
+	// A value the server rejects with 400 is not waited for, so the timeout
+	// stays at the request timeout.
+	if _, err := NewVolumeApi(short).Create(context.Background(), "v", WithHeaders(map[string]string{"x-e2b-kruise-volume-wait-success-seconds": "soon"})); err == nil {
+		t.Error("Create with a non-numeric wait header succeeded beyond the request timeout")
+	}
+}
+
 // A per-call header overrides a configured one whatever the case of its name:
 // the two must not be sent as two headers whose order on the wire is random.
 func TestWithHeadersCaseInsensitiveOverride(t *testing.T) {

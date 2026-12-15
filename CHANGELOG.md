@@ -76,10 +76,14 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
     `x-e2b-kruise-volume-*` headers through the new `WithHeaders`
     connection option (the Go counterpart of the official `headers`
     connection option: `x-e2b-kruise-volume-size`, `-storage-class`,
-    `-access-mode`, `-wait-success-seconds`); a header left out is omitted, and header names are compared case-insensitively, so a per-call header replaces a configured one with the same name in another spelling. The headers are sent on the volume control plane and on envd runtime requests, not on the sandbox control plane; on runtime requests the custom names are lower-cased, so a header differing from a sandbox header in case only (such as `E2b-Sandbox-Port`) is not sent twice. The server fills an omitted size or access
+    `-access-mode`, `-wait-success-seconds`); a header left out is omitted, and header names are compared case-insensitively, so a per-call header replaces a configured one with the same name in another spelling. The headers are sent on the volume control plane and on envd runtime requests, not on the sandbox control plane; on runtime requests the custom names are lower-cased and replace the default headers that differ from them in case only (such as `E2b-Sandbox-Port`, or `authorization` over `Authorization`), so none of them is sent twice. The server fills an omitted size or access
     mode only from the StorageClass annotations
     `e2b.agents.kruise.io/default-volume-size` and
-    `e2b.agents.kruise.io/default-volume-access-mode`, and the access mode is
+    `e2b.agents.kruise.io/default-volume-access-mode`; the client timeout of
+    `Create` is extended by the PVC wait the server applies (its default of
+    60s when `x-e2b-kruise-volume-wait-success-seconds` is omitted or not
+    positive, the header value otherwise), so the call outlives the
+    server-side wait and the caller still learns the volume ID to clean it up. The access mode is
     required: a `Create` without either the header or the annotation fails
     with 400. Only `Immediate`-binding StorageClasses are supported.
   - Two runnable examples: `examples/volume-example` (create → mount into
