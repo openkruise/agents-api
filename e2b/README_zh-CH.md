@@ -108,7 +108,7 @@ func main() {
 | `WithCodeInterpreterPort(port int)`   | 代码解释器端口，默认 `49999`                              |
 | `WithRequestTimeout(d time.Duration)` | 单次请求（list/kill/sendInput）的超时；同时限制 Start/ConnectToProcess 等待命令启动的时长。默认 60s。0 禁用单次请求超时，等待命令启动则仍回退 60s 默认值                                  |
 | `WithHTTPClient(client *http.Client)` | 自定义 HTTP 客户端用于 API 请求                            |
-| `WithHeaders(headers map[string]string)` | 附加请求头，合并到已配置的请求头之上；`VolumeApi.Create` 的 Agents 存储选项通过它传入 |
+| `WithHeaders(headers map[string]string)` | 附加请求头，合并到已配置的请求头之上（请求头名不区分大小写）；只随 volume 控制面请求和 envd 运行时请求发送，不会随 sandbox 控制面请求（创建/杀死/列出 sandbox）发送。`VolumeApi.Create` 的 Agents 存储选项通过它传入 |
 
 #### 优先级
 
@@ -271,7 +271,7 @@ fmt.Printf("总计: %d 个 sandbox\n", len(allSandboxes))
 
 Volume 是可挂载到 sandbox 中的持久化文件系统。接口与 E2B 官方 SDK `Volume` 的控制面一致：`VolumeApi` 在控制面（`/volumes`）管理 volume 生命周期，`Volume` 实例是 volume 的句柄（ID、name、token）。官方 SDK 的 volume 内容操作不属于本包：Agents 服务端尚未提供 volume 内容 API（`/volumecontent`），请通过挂载了该 volume 的 sandbox 读写 volume 文件。
 
-完整示例：[examples/volume-example](../examples/volume-example)（创建 → 挂载到 sandbox 并验证 → 重新连接 → 销毁；加 `-keep` 可保留 volume 和 sandbox；`-storage-class`、`-access-mode`、`-size`、`-wait-success-seconds` 用于设置 `Create` 的存储请求头，不传则使用集群默认 StorageClass）。同一个 volume 以不同 subPath 挂载多次：[examples/volume-subpath-example](../examples/volume-subpath-example)。
+完整示例：[examples/volume-example](../examples/volume-example)（创建 → 挂载到 sandbox 并验证 → 重新连接 → 销毁；加 `-keep` 可保留 volume 和 sandbox；`-storage-class`、`-access-mode`、`-size`、`-wait-success-seconds` 用于设置 `Create` 的存储请求头，不传则使用 Agents 标记的默认 StorageClass；`-check-auth` 额外验证 401 映射，适用于启用了 API Key 认证的集群）。同一个 volume 以不同 subPath 挂载多次：[examples/volume-subpath-example](../examples/volume-subpath-example)。
 
 ```go
 volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(
@@ -280,7 +280,8 @@ volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(
 ))
 
 // 创建 volume。Agents 存储选项以 x-e2b-kruise-volume-* 原始请求头的形式
-// 通过 WithHeaders 传入。
+// 通过 WithHeaders 传入。不传 storage-class 请求头时，使用 Agents 标记的
+// 默认 StorageClass（而不是 Kubernetes 默认 StorageClass）。
 vol, err := volApi.Create(ctx, "my-vol", e2b.WithHeaders(map[string]string{
 	"x-e2b-kruise-volume-size":        "10Gi",
 	"x-e2b-kruise-volume-access-mode": "ReadWriteMany",
@@ -328,11 +329,11 @@ sb, err := e2b.Create(ctx, "code-interpreter",
 | `List(ctx, opts...) ([]VolumeInfo, error)`           | 列出全部 volume；响应体为 `null` 或空时返回空列表（官方：`Volume.list`）                                     |
 | `Destroy(ctx, volumeID, opts...) (bool, error)`      | 删除 volume；不存在时返回 `false, nil`（官方：`Volume.destroy`）                                |
 
-`Create` 的 Agents 存储选项以 `x-e2b-kruise-volume-*` 原始扩展请求头传入，通过 `WithHeaders`（对应官方的 `headers` 连接选项），不为每个请求头单独提供 option。未传的项只有在 StorageClass 带有 `e2b.agents.kruise.io/default-volume-size` / `e2b.agents.kruise.io/default-volume-access-mode` 注解时才会被填充；access mode 是必填的，既不传请求头又没有注解时 `Create` 返回 400，size 同理。显式传入 0 或负数 size 会被拒绝，且仅支持 `Immediate` 绑定模式的 StorageClass（`WaitForFirstConsumer` 会被拒绝）：
+`Create` 的 Agents 存储选项以 `x-e2b-kruise-volume-*` 原始扩展请求头传入，通过 `WithHeaders`（对应官方的 `headers` 连接选项），不为每个请求头单独提供 option。未传的项只有在 StorageClass 带有 `e2b.agents.kruise.io/default-volume-size` / `e2b.agents.kruise.io/default-volume-access-mode` 注解时才会被填充；access mode 是必填的，既不传请求头又没有注解时 `Create` 返回 400，size 同理。不传 `x-e2b-kruise-volume-storage-class` 时选用的是 Agents 标记的默认 StorageClass，而不是 Kubernetes 默认 StorageClass：只配置了 Kubernetes 默认类的集群仍需显式传该请求头，否则 `Create` 返回 400。显式传入 0 或负数 size 会被拒绝，且仅支持 `Immediate` 绑定模式的 StorageClass（`WaitForFirstConsumer` 会被拒绝）：
 
 | 请求头                                             | 含义                                                        |
 |----------------------------------------------------|-------------------------------------------------------------|
-| `x-e2b-kruise-volume-storage-class`                | 使用的 StorageClass；留空则解析 Agents 默认类                |
+| `x-e2b-kruise-volume-storage-class`                | 使用的 StorageClass；留空则解析 Agents 标记的默认类（不是 Kubernetes 默认类） |
 | `x-e2b-kruise-volume-access-mode`                  | `ReadWriteOnce`、`ReadOnlyMany`、`ReadWriteMany`、`ReadWriteOncePod` |
 | `x-e2b-kruise-volume-size`                         | PVC 容量，Kubernetes quantity 格式，如 `"10Gi"`             |
 | `x-e2b-kruise-volume-wait-success-seconds`         | 等待 PVC 绑定的秒数；0 使用服务端默认值                      |
@@ -346,7 +347,7 @@ vol, err := volApi.Create(ctx, "my-volume", e2b.WithHeaders(map[string]string{
 }))
 ```
 
-`WithHeaders` 将请求头合并到连接上已配置的请求头之上，仅对本次调用生效，可与其他按次选项组合使用。认证请求头最后设置，因此自定义请求头无法覆盖 `X-API-Key`。
+`WithHeaders` 将请求头合并到连接上已配置的请求头之上，仅对本次调用生效，可与其他按次选项组合使用；请求头名不区分大小写，按次传入的请求头会替换配置中同名但大小写不同的请求头。在 volume 控制面请求上，认证请求头最后设置，因此自定义请求头无法覆盖 `X-API-Key`。
 
 `Volume` 持有 `VolumeID`、`Name`、`Token`、`Domain`（`Token` 和 `Domain` 为官方 API 的保留字段，在 Agents 上为空），也可通过 `NewVolume(volumeID, name, token, domain string, config *ConnectionConfig)` 在本地构造——对应官方的 `new Volume(...)` 构造函数，不发起 API 调用。
 

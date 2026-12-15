@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -255,8 +256,13 @@ func (c *Config) SandboxHeaders(sandboxID string) map[string]string {
 	headers["e2b-sandbox-id"] = sandboxID
 	headers["e2b-sandbox-port"] = fmt.Sprintf("%d", c.runtimePort())
 
+	// Header names are case-insensitive but map keys are not: a custom
+	// "E2b-Sandbox-Port" would sit next to the "e2b-sandbox-port" written above
+	// and the gateway could route on either. Lower-casing the custom names makes
+	// the two one entry; the port CodeInterpreterHeaders writes after this call
+	// is then the single value on code-interpreter requests.
 	for k, v := range c.Headers {
-		headers[k] = v
+		headers[strings.ToLower(k)] = v
 	}
 	return headers
 }

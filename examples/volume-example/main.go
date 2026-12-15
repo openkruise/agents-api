@@ -49,13 +49,14 @@ func envOr(key, fallback string) string {
 
 func main() {
 	keep := flag.Bool("keep", false, "keep the created volume and sandbox instead of cleaning them up")
-	storageClass := flag.String("storage-class", "", "x-e2b-kruise-volume-storage-class header for Create; empty uses the cluster's default StorageClass")
-	accessMode := flag.String("access-mode", "", "x-e2b-kruise-volume-access-mode header for Create; empty relies on the default StorageClass annotation")
-	size := flag.String("size", "", "x-e2b-kruise-volume-size header for Create; empty relies on the default StorageClass annotation")
+	storageClass := flag.String("storage-class", "", "x-e2b-kruise-volume-storage-class header for Create; empty uses the StorageClass Agents marks as default, not the Kubernetes default class")
+	accessMode := flag.String("access-mode", "", "x-e2b-kruise-volume-access-mode header for Create; empty relies on the annotations of the selected StorageClass")
+	size := flag.String("size", "", "x-e2b-kruise-volume-size header for Create; empty relies on the annotations of the selected StorageClass")
 	waitSuccessSeconds := flag.String("wait-success-seconds", "", "x-e2b-kruise-volume-wait-success-seconds header for Create; empty omits the header")
+	checkAuth := flag.Bool("check-auth", false, "also check that an invalid API key is rejected with 401; a cluster with API key authentication disabled handles it as an anonymous user instead")
 	flag.Parse()
 
-	if err := run(context.Background(), *keep, storageCreateOpts(*storageClass, *accessMode, *size, *waitSuccessSeconds)); err != nil {
+	if err := run(context.Background(), *keep, *checkAuth, storageCreateOpts(*storageClass, *accessMode, *size, *waitSuccessSeconds)); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -63,7 +64,7 @@ func main() {
 // storageCreateOpts turns the storage flags into the Create options: the
 // Agents storage options are sent as the raw x-e2b-kruise-volume-* headers
 // through WithHeaders. Only the flags that are set are sent; with none set,
-// Create relies on the cluster's default StorageClass and its annotations.
+// Create relies on the StorageClass Agents marks as default and its annotations.
 func storageCreateOpts(storageClass, accessMode, size, waitSuccessSeconds string) []sandbox.ConnectionConfigOption {
 	headers := map[string]string{}
 	for header, value := range map[string]string{
@@ -86,7 +87,7 @@ func storageCreateOpts(storageClass, accessMode, size, waitSuccessSeconds string
 // cleanup in this function runs before main exits with a non-zero status;
 // log.Fatal inside would skip it and leak the volumes. A failed cleanup is
 // reported as an error as well, so a leaked volume does not exit 0 either.
-func run(ctx context.Context, keep bool, createOpts []sandbox.ConnectionConfigOption) (err error) {
+func run(ctx context.Context, keep, checkAuth bool, createOpts []sandbox.ConnectionConfigOption) (err error) {
 	apiKey := envOr("E2B_API_KEY", defaultAPIKey)
 	domain := envOr("E2B_DOMAIN", defaultDomain)
 	// E2B_TEMPLATE is optional: when unset, a template is picked from the
@@ -120,10 +121,11 @@ func run(ctx context.Context, keep bool, createOpts []sandbox.ConnectionConfigOp
 		return err
 	}
 
-	// Error mapping on the control plane: a wrong API key is an
-	// *AuthenticationError (HTTP 401), a missing volume a *VolumeNotFoundError.
+	// Error mapping on the control plane: a missing volume is a
+	// *VolumeNotFoundError, and with -check-auth a wrong API key an
+	// *AuthenticationError (HTTP 401).
 	fmt.Println("\n--- Control plane error mapping ---")
-	if err := demonstrateControlPlaneErrors(ctx, volApi, configOpts); err != nil {
+	if err := demonstrateControlPlaneErrors(ctx, volApi, configOpts, checkAuth); err != nil {
 		return err
 	}
 
@@ -215,13 +217,17 @@ func run(ctx context.Context, keep bool, createOpts []sandbox.ConnectionConfigOp
 
 	// Both mount points must be the requested volume mounts, not plain
 	// writable directories: the isolation check below would pass on those as
-	// well. The CSI driver exposes a mount as a symlink into its mount root, so
-	// the symlink and its target are asserted first. The target ends in
-	// md5(mount path), which is stable per path and says nothing about which
-	// volume is mounted, so it does not replace the isolation check. The files
-	// are written from inside the sandbox: the Agents server does not serve the
-	// volume content API (/volumecontent), so the SDK offers no content
-	// methods.
+	// well. Premise of this check: the example targets the Agents deployment
+	// layout in which the CSI driver exposes every mount as a symlink under
+	// /run/csi/mount-root/, so a mount with another shared root is rejected
+	// as well. The symlink and its target are asserted, which tells a mount of
+	// this layout from a plain directory; it does not prove the target is
+	// currently mounted, and the target ends in md5(mount path), which is
+	// stable per path and says nothing about which volume is behind it. The
+	// two-way marker check below therefore verifies the file isolation between
+	// the two paths, not the identity of the volumes. The files are written
+	// from inside the sandbox: the Agents server does not serve the volume
+	// content API (/volumecontent), so the SDK offers no content methods.
 	fmt.Println("\n[0] Checking the mounts inside the sandbox")
 	if code, _, err := runInSandbox(ctx, sb, fmt.Sprintf("ls -la /mnt/ ; ls -la %s/ %s/", mountPath, mountPathB)); err != nil || code != 0 {
 		return fmt.Errorf("listing the mount points: exit=%d err=%v", code, err)
@@ -229,8 +235,12 @@ func run(ctx context.Context, keep bool, createOpts []sandbox.ConnectionConfigOp
 
 	fmt.Println("\n[0a] Checking that both mount points are CSI mounts")
 	for _, m := range []string{mountPath, mountPathB} {
-		if code, out, err := runInSandbox(ctx, sb, fmt.Sprintf("readlink %s", m)); err != nil || code != 0 {
-			return fmt.Errorf("%s is not a mounted symlink (a plain directory instead): exit=%d err=%v", m, code, err)
+		if code, out, err := runInSandbox(ctx, sb, fmt.Sprintf("readlink %s", m)); err != nil {
+			return fmt.Errorf("readlink %s failed: %w", m, err)
+		} else if code != 0 {
+			// readlink exits 1 on a path that is not a symlink; anything else
+			// (the command missing, a permission problem) shows the same way.
+			return fmt.Errorf("readlink %s exited with %d: not a symlink (a plain directory?), or readlink itself failed", m, code)
 		} else if !strings.HasPrefix(strings.TrimSpace(out), csiMountRoot) {
 			return fmt.Errorf("%s points to %q, want a path under %s", m, strings.TrimSpace(out), csiMountRoot)
 		} else {
@@ -293,18 +303,23 @@ func listVolumes(ctx context.Context, volApi *sandbox.VolumeApi) error {
 
 // demonstrateControlPlaneErrors exercises the typed errors of the control
 // plane and fails when the server's answer does not map to the expected type.
-func demonstrateControlPlaneErrors(ctx context.Context, volApi *sandbox.VolumeApi, configOpts []sandbox.ConnectionConfigOption) error {
-	// 1. 401 -> *AuthenticationError.
-	badKeyOpts := append([]sandbox.ConnectionConfigOption{}, configOpts...)
-	badKeyOpts = append(badKeyOpts, sandbox.WithAPIKey("invalid-api-key"))
-	if _, err := sandbox.NewVolumeApi(sandbox.NewConnectionConfig(badKeyOpts...)).List(ctx); err != nil {
-		var authErr *sandbox.AuthenticationError
-		if !errors.As(err, &authErr) {
-			return fmt.Errorf("an invalid API key: got %T %v, want *AuthenticationError", err, err)
+func demonstrateControlPlaneErrors(ctx context.Context, volApi *sandbox.VolumeApi, configOpts []sandbox.ConnectionConfigOption, checkAuth bool) error {
+	// 1. 401 -> *AuthenticationError, only when asked for: a cluster with API
+	// key authentication disabled handles an invalid key as an anonymous user.
+	if checkAuth {
+		badKeyOpts := append([]sandbox.ConnectionConfigOption{}, configOpts...)
+		badKeyOpts = append(badKeyOpts, sandbox.WithAPIKey("invalid-api-key"))
+		if _, err := sandbox.NewVolumeApi(sandbox.NewConnectionConfig(badKeyOpts...)).List(ctx); err != nil {
+			var authErr *sandbox.AuthenticationError
+			if !errors.As(err, &authErr) {
+				return fmt.Errorf("an invalid API key: got %T %v, want *AuthenticationError", err, err)
+			}
+			fmt.Printf("    401 -> AuthenticationError: %s\n", authErr.Message)
+		} else {
+			return errors.New("an invalid API key was accepted by the server")
 		}
-		fmt.Printf("    401 -> AuthenticationError: %s\n", authErr.Message)
 	} else {
-		return errors.New("an invalid API key was accepted by the server")
+		fmt.Println("    401 check skipped (pass -check-auth on a cluster with API key authentication enabled)")
 	}
 
 	// 2. 404 -> *VolumeNotFoundError, also matched by AsVolumeError.

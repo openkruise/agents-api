@@ -3,7 +3,9 @@ package e2b
 import (
 	"fmt"
 	"net/http"
+	"net/textproto"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -184,23 +186,44 @@ func WithHTTPClient(httpClient *http.Client) ConnectionConfigOption {
 
 // WithHeaders sets additional headers to send with the requests, on top of
 // the headers already configured (a per-call header wins over a configured
-// one with the same name). It is the Go counterpart of the official "headers"
-// connection option; the Agents storage options of VolumeApi.Create are
-// passed this way, as the raw x-e2b-kruise-volume-* headers.
+// one with the same name, compared case-insensitively: the keys are
+// canonicalized on merge, so a configured X-E2b-Kruise-Volume-Size and a
+// per-call x-e2b-kruise-volume-size do not end up as two headers; within one
+// map the spelling that sorts last wins, so the result never depends on the
+// map iteration order). It is the
+// Go counterpart of the official "headers" connection option; the Agents
+// storage options of VolumeApi.Create are passed this way, as the raw
+// x-e2b-kruise-volume-* headers. The headers are sent on the volume control
+// plane and on the envd runtime requests, not on the sandbox control plane
+// (sandbox create/kill/list), which only carries the authentication.
 func WithHeaders(headers map[string]string) ConnectionConfigOption {
 	return func(c *ConnectionConfig) {
 		if len(headers) == 0 {
 			return
 		}
-		merged := make(map[string]string, len(c.Headers)+len(headers))
-		for k, v := range c.Headers {
-			merged[k] = v
-		}
-		for k, v := range headers {
+		merged := canonicalHeaders(c.Headers)
+		for k, v := range canonicalHeaders(headers) {
 			merged[k] = v
 		}
 		c.Headers = merged
 	}
+}
+
+// canonicalHeaders returns a copy of headers under canonical header names.
+// Header names are case-insensitive but map keys are not, so one map may hold
+// a name in two spellings; the spelling that sorts last wins, which makes the
+// outcome the same whatever the map iteration order is.
+func canonicalHeaders(headers map[string]string) map[string]string {
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make(map[string]string, len(headers))
+	for _, k := range keys {
+		out[textproto.CanonicalMIMEHeaderKey(k)] = headers[k]
+	}
+	return out
 }
 
 // GetAPIURL returns the base API URL.

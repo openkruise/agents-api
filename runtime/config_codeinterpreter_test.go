@@ -46,6 +46,34 @@ func TestCodeInterpreterHeadersInvalidPortFallback(t *testing.T) {
 	}
 }
 
+// A custom header whose name differs from a sandbox header in case only must
+// not produce a second header the gateway could route on: the names are
+// unified, and the code-interpreter port is the single value on interpreter
+// requests.
+func TestSandboxHeadersUnifyHeaderNameCase(t *testing.T) {
+	cfg := NewConfig(WithHeaders(map[string]string{"E2b-Sandbox-Port": "1234", "X-Custom": "c"}))
+
+	envd := cfg.SandboxHeaders("sbx")
+	// On runtime requests the custom port still wins, like any other header.
+	if got := envd["e2b-sandbox-port"]; got != "1234" {
+		t.Errorf("runtime port with custom header = %q, want 1234", got)
+	}
+	if _, ok := envd["E2b-Sandbox-Port"]; ok {
+		t.Errorf("runtime headers keep a second spelling of the port header: %v", envd)
+	}
+	if got := envd["x-custom"]; got != "c" {
+		t.Errorf("x-custom = %q, want c", got)
+	}
+
+	interpreter := cfg.CodeInterpreterHeaders("sbx")
+	if got := interpreter["e2b-sandbox-port"]; got != "49999" {
+		t.Errorf("interpreter port = %q, want 49999", got)
+	}
+	if len(interpreter) != len(envd) {
+		t.Errorf("interpreter headers %v differ in size from runtime headers %v", interpreter, envd)
+	}
+}
+
 func TestWithConfigCopiesCodeInterpreterPort(t *testing.T) {
 	src := NewConfig(WithCodeInterpreterPort(50010))
 	dst := NewConfig(WithConfig(src))

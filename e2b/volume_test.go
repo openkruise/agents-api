@@ -397,7 +397,8 @@ func TestWithHeaders(t *testing.T) {
 	cfg := NewConnectionConfig(WithHeaders(base))
 	derived := cfg.withOptions(WithHeaders(extra))
 
-	want := map[string]string{"x-base": "base", "x-extra": "extra", "x-shared": "extra"}
+	// Keys are canonicalized, so they are stored under the canonical name.
+	want := map[string]string{"X-Base": "base", "X-Extra": "extra", "X-Shared": "extra"}
 	if len(derived.Headers) != len(want) {
 		t.Errorf("derived headers = %v, want %v", derived.Headers, want)
 	}
@@ -406,10 +407,65 @@ func TestWithHeaders(t *testing.T) {
 			t.Errorf("derived header %s = %q, want %q", k, derived.Headers[k], v)
 		}
 	}
-	if cfg.Headers["x-shared"] != "base" || len(cfg.Headers) != 2 {
+	if cfg.Headers["X-Shared"] != "base" || len(cfg.Headers) != 2 {
 		t.Errorf("WithHeaders changed the base config headers: %v", cfg.Headers)
 	}
 	if len(extra) != 2 || base["x-extra"] != "" {
 		t.Errorf("WithHeaders changed the caller's maps: base=%v extra=%v", base, extra)
+	}
+}
+
+// A per-call header overrides a configured one whatever the case of its name:
+// the two must not be sent as two headers whose order on the wire is random.
+func TestWithHeadersCaseInsensitiveOverride(t *testing.T) {
+	cfg, mux := newVolumeTestServer(t)
+	var got http.Header
+	mux.HandleFunc("/volumes", func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		respondJSON(t, w, http.StatusCreated, `{"volumeID":"vol-1","name":"v"}`)
+	})
+	base := NewConnectionConfig(WithAPIKey("test-key"), WithAPIURL(cfg.GetAPIURL()),
+		WithHeaders(map[string]string{"X-E2b-Kruise-Volume-Size": "10Gi"}))
+
+	derived := base.withOptions(WithHeaders(map[string]string{"x-e2b-kruise-volume-size": "1Gi"}))
+	if len(derived.Headers) != 1 || derived.Headers["X-E2b-Kruise-Volume-Size"] != "1Gi" {
+		t.Fatalf("derived headers = %v, want only X-E2b-Kruise-Volume-Size: 1Gi", derived.Headers)
+	}
+	if _, err := NewVolumeApi(base).Create(context.Background(), "v", WithHeaders(map[string]string{"x-e2b-kruise-volume-size": "1Gi"})); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if values := got.Values("X-E2b-Kruise-Volume-Size"); len(values) != 1 || values[0] != "1Gi" {
+		t.Errorf("size header on the request = %v, want [1Gi]", values)
+	}
+
+	// A map assigned to Headers directly may hold one name in two spellings;
+	// the request must be the same for every call rather than random, and an
+	// unrelated per-call header must not change which spelling wins.
+	base.Headers = map[string]string{"X-E2b-Kruise-Volume-Size": "10Gi", "x-e2b-kruise-volume-size": "1Gi"}
+	var first []string
+	for i := 0; i < 2; i++ {
+		opts := []ConnectionConfigOption{}
+		if i == 1 {
+			opts = append(opts, WithHeaders(map[string]string{"x-trace": "t"}))
+		}
+		if _, err := NewVolumeApi(base).Create(context.Background(), "v", opts...); err != nil {
+			t.Fatalf("Create %d: %v", i, err)
+		}
+		values := got.Values("X-E2b-Kruise-Volume-Size")
+		if len(values) != 1 {
+			t.Fatalf("Create %d: size header on the request = %v, want exactly one value", i, values)
+		}
+		if i == 0 {
+			first = values
+		} else if values[0] != first[0] {
+			t.Errorf("size header differs with an unrelated per-call header: %q then %q", first[0], values[0])
+		}
+	}
+	// The documented rule: within one map the spelling that sorts last wins.
+	if first[0] != "1Gi" {
+		t.Errorf("size header = %q, want the value of the spelling that sorts last (1Gi)", first[0])
+	}
+	if got.Get("X-Trace") != "t" {
+		t.Errorf("x-trace header on the request = %q, want t", got.Get("X-Trace"))
 	}
 }

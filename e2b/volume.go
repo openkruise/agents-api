@@ -246,9 +246,13 @@ func (c *ConnectionConfig) volumeMetadataClient() *http.Client {
 	return &http.Client{Timeout: c.RequestTimeout}
 }
 
+// volumeApplyHeaders sets the configured headers on the request under
+// canonical names, so a map holding one name in two spellings (only possible
+// when the map was assigned to ConnectionConfig.Headers directly; WithHeaders
+// canonicalizes its keys) yields one header, the same for every call.
 func volumeApplyHeaders(req *http.Request, headers map[string]string) {
-	for k, val := range headers {
-		req.Header.Set(k, val)
+	for k, v := range canonicalHeaders(headers) {
+		req.Header.Set(k, v)
 	}
 }
 

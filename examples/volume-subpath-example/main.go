@@ -17,7 +17,7 @@
 //
 // The storage options of Create are optional flags (-storage-class,
 // -access-mode, -size, -wait-success-seconds); without them the volume is
-// created from the cluster's default StorageClass.
+// created from the StorageClass Agents marks as default.
 package main
 
 import (
@@ -59,9 +59,9 @@ func envOr(key, fallback string) string {
 
 func main() {
 	keep := flag.Bool("keep", false, "keep the created volume and sandbox instead of cleaning them up")
-	storageClass := flag.String("storage-class", "", "x-e2b-kruise-volume-storage-class header for Create; empty uses the cluster's default StorageClass")
-	accessMode := flag.String("access-mode", "", "x-e2b-kruise-volume-access-mode header for Create; empty relies on the default StorageClass annotation")
-	size := flag.String("size", "", "x-e2b-kruise-volume-size header for Create; empty relies on the default StorageClass annotation")
+	storageClass := flag.String("storage-class", "", "x-e2b-kruise-volume-storage-class header for Create; empty uses the StorageClass Agents marks as default, not the Kubernetes default class")
+	accessMode := flag.String("access-mode", "", "x-e2b-kruise-volume-access-mode header for Create; empty relies on the annotations of the selected StorageClass")
+	size := flag.String("size", "", "x-e2b-kruise-volume-size header for Create; empty relies on the annotations of the selected StorageClass")
 	waitSuccessSeconds := flag.String("wait-success-seconds", "", "x-e2b-kruise-volume-wait-success-seconds header for Create; empty omits the header")
 	flag.Parse()
 
@@ -73,7 +73,7 @@ func main() {
 // storageCreateOpts turns the storage flags into the Create options: the
 // Agents storage options are sent as the raw x-e2b-kruise-volume-* headers
 // through WithHeaders. Only the flags that are set are sent; with none set,
-// Create relies on the cluster's default StorageClass and its annotations.
+// Create relies on the StorageClass Agents marks as default and its annotations.
 func storageCreateOpts(storageClass, accessMode, size, waitSuccessSeconds string) []sandbox.ConnectionConfigOption {
 	headers := map[string]string{}
 	for header, value := range map[string]string{

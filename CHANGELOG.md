@@ -76,7 +76,7 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
     `x-e2b-kruise-volume-*` headers through the new `WithHeaders`
     connection option (the Go counterpart of the official `headers`
     connection option: `x-e2b-kruise-volume-size`, `-storage-class`,
-    `-access-mode`, `-wait-success-seconds`); a header left out is omitted. The server fills an omitted size or access
+    `-access-mode`, `-wait-success-seconds`); a header left out is omitted, and header names are compared case-insensitively, so a per-call header replaces a configured one with the same name in another spelling. The headers are sent on the volume control plane and on envd runtime requests, not on the sandbox control plane; on runtime requests the custom names are lower-cased, so a header differing from a sandbox header in case only (such as `E2b-Sandbox-Port`) is not sent twice. The server fills an omitted size or access
     mode only from the StorageClass annotations
     `e2b.agents.kruise.io/default-volume-size` and
     `e2b.agents.kruise.io/default-volume-access-mode`, and the access mode is
@@ -90,8 +90,10 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
     need one and the official default template name may not exist on a
     given Agents cluster. Both take the storage options as optional flags
     (`-storage-class`, `-access-mode`, `-size`, `-wait-success-seconds`);
-    without them the volume is created from the cluster's default
-    StorageClass.
+    without them the volume is created from the StorageClass Agents marks
+    as default (not the Kubernetes default StorageClass). `volume-example`
+    checks the 401 mapping only with `-check-auth`, since a cluster with API
+    key authentication disabled handles an invalid key as an anonymous user.
 - Java: the first behavior test suite for the command paths
   (`CommandsTest`, runtime/java and its embedded copy in e2b/java). An
   in-process mock envd speaking the same Connect Protocol wire format as

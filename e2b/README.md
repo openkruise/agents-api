@@ -112,7 +112,7 @@ Applied via `e2b.NewConnectionConfig(opts...)` or embedded in `Create/Connect` w
 | `WithCodeInterpreterPort(port int)`   | Code interpreter port, defaults to `49999`                     |
 | `WithRequestTimeout(d time.Duration)` | Timeout for single requests (list/kill/sendInput); also limits how long Start/ConnectToProcess wait for a command to start. Default 60s. 0 disables single-request timeouts — the wait for a command to start then still falls back to the 60s default |
 | `WithHTTPClient(client *http.Client)` | Custom HTTP client for API requests                            |
-| `WithHeaders(headers map[string]string)` | Additional request headers, merged over the configured ones; the Agents storage options of `VolumeApi.Create` are passed this way |
+| `WithHeaders(headers map[string]string)` | Additional request headers, merged over the configured ones (names compared case-insensitively); sent on the volume control plane and on envd runtime requests, not on the sandbox control plane (create/kill/list sandboxes). The Agents storage options of `VolumeApi.Create` are passed this way |
 
 #### Priority
 
@@ -277,7 +277,7 @@ fmt.Printf("Total: %d sandboxes\n", len(allSandboxes))
 
 Volumes are persistent filesystems that can be mounted into sandboxes. The API follows the control plane of the official E2B SDK's `Volume`: `VolumeApi` manages the volume lifecycle on the control plane (`/volumes`), and a `Volume` instance is the handle to a volume (ID, name, token). The volume content operations of the official SDK are not part of this package: the Agents server does not serve the volume content API (`/volumecontent`), so read and write volume files through a sandbox the volume is mounted in.
 
-Full example: [examples/volume-example](../examples/volume-example) (create → mount into a sandbox and verify → reconnect → destroy; `-keep` leaves the volume and sandbox running; `-storage-class`, `-access-mode`, `-size` and `-wait-success-seconds` set the storage headers of `Create`, otherwise the cluster's default StorageClass is used). Mounting one volume several times with different subPaths: [examples/volume-subpath-example](../examples/volume-subpath-example).
+Full example: [examples/volume-example](../examples/volume-example) (create → mount into a sandbox and verify → reconnect → destroy; `-keep` leaves the volume and sandbox running; `-storage-class`, `-access-mode`, `-size` and `-wait-success-seconds` set the storage headers of `Create`, otherwise the StorageClass Agents marks as its default is used; `-check-auth` also verifies the 401 mapping, for clusters with API key authentication enabled). Mounting one volume several times with different subPaths: [examples/volume-subpath-example](../examples/volume-subpath-example).
 
 ```go
 volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(
@@ -286,7 +286,9 @@ volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(
 ))
 
 // Create a volume. The Agents storage options go in as the raw
-// x-e2b-kruise-volume-* headers through WithHeaders.
+// x-e2b-kruise-volume-* headers through WithHeaders. Without the
+// storage-class header, the StorageClass Agents marks as its default is
+// used (not the Kubernetes default StorageClass).
 vol, err := volApi.Create(ctx, "my-vol", e2b.WithHeaders(map[string]string{
 	"x-e2b-kruise-volume-size":        "10Gi",
 	"x-e2b-kruise-volume-access-mode": "ReadWriteMany",
@@ -334,11 +336,11 @@ Every method accepts per-call `ConnectionConfigOption` overrides (`opts ...Conne
 | `List(ctx, opts...) ([]VolumeInfo, error)`                  | List all volumes; a null or empty body yields an empty list (official: `Volume.list`) |
 | `Destroy(ctx, volumeID, opts...) (bool, error)`             | Delete a volume; returns `false, nil` when it does not exist (official: `Volume.destroy`)       |
 
-Agents storage options for `Create` are passed as the raw `x-e2b-kruise-volume-*` extension headers through `WithHeaders`, the Go counterpart of the official `headers` connection option — there is no dedicated option per header. A header left out is filled from the StorageClass annotations `e2b.agents.kruise.io/default-volume-size` and `e2b.agents.kruise.io/default-volume-access-mode` when they exist; the access mode is required, so a `Create` without either the header or the annotation fails with 400, as does an omitted size without its annotation. An explicit zero or negative size is rejected, and only StorageClasses with the `Immediate` binding mode are supported (`WaitForFirstConsumer` is rejected):
+Agents storage options for `Create` are passed as the raw `x-e2b-kruise-volume-*` extension headers through `WithHeaders`, the Go counterpart of the official `headers` connection option — there is no dedicated option per header. A header left out is filled from the StorageClass annotations `e2b.agents.kruise.io/default-volume-size` and `e2b.agents.kruise.io/default-volume-access-mode` when they exist; the access mode is required, so a `Create` without either the header or the annotation fails with 400, as does an omitted size without its annotation. Leaving out `x-e2b-kruise-volume-storage-class` selects the StorageClass Agents marks as its default, not the Kubernetes default StorageClass: a cluster whose only default is the Kubernetes one still needs the header, otherwise `Create` fails with 400. An explicit zero or negative size is rejected, and only StorageClasses with the `Immediate` binding mode are supported (`WaitForFirstConsumer` is rejected):
 
 | Header                                             | Meaning                                                                 |
 |----------------------------------------------------|-------------------------------------------------------------------------|
-| `x-e2b-kruise-volume-storage-class`                | StorageClass to use; empty resolves the Agents default class             |
+| `x-e2b-kruise-volume-storage-class`                | StorageClass to use; empty resolves the class Agents marks as default (not the Kubernetes default class) |
 | `x-e2b-kruise-volume-access-mode`                  | `ReadWriteOnce`, `ReadOnlyMany`, `ReadWriteMany`, `ReadWriteOncePod`   |
 | `x-e2b-kruise-volume-size`                         | PVC size as a Kubernetes quantity, e.g. `"10Gi"`                       |
 | `x-e2b-kruise-volume-wait-success-seconds`         | How long to wait for the PVC to bind; 0 uses the server default         |
@@ -352,7 +354,7 @@ vol, err := volApi.Create(ctx, "my-volume", e2b.WithHeaders(map[string]string{
 }))
 ```
 
-`WithHeaders` merges the headers over the ones configured on the connection, for that call only, and composes with the other per-call options. Authentication headers are applied last, so a header cannot override `X-API-Key`.
+`WithHeaders` merges the headers over the ones configured on the connection, for that call only, and composes with the other per-call options; header names are compared case-insensitively, so a per-call header replaces a configured one with the same name in another spelling. On volume control-plane requests the authentication headers are applied last, so a header cannot override `X-API-Key`.
 
 `Volume` holds `VolumeID`, `Name`, `Token` and `Domain` (`Token` and `Domain` are reserved by the official API and empty on Agents) and is also constructible locally with `NewVolume(volumeID, name, token, domain string, config *ConnectionConfig)` — the official `new Volume(...)` constructor, without an API call.
 
