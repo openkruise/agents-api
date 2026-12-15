@@ -81,9 +81,11 @@ func main() {
 	volApi := sandbox.NewVolumeApi(sandbox.NewConnectionConfig(configOpts...))
 
 	// ========== 1. Create the volume ==========
-	volumeName := fmt.Sprintf("go-sdk-subpath-example-%d", os.Getpid())
+	// A per-run name: a PID may be reused by a later run, and the server could
+	// then hand back the volume a previous -keep run left behind.
+	volumeName := fmt.Sprintf("go-sdk-subpath-example-%d", time.Now().UnixNano())
 	fmt.Printf("\n--- Creating volume: %s ---\n", volumeName)
-	vol, err := volApi.Create(ctx, volumeName)
+	vol, err := volApi.Create(ctx, volumeName, nil)
 	if err != nil {
 		log.Fatalf("Failed to create volume: %v", err)
 	}

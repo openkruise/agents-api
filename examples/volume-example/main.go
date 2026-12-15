@@ -26,8 +26,6 @@ const (
 	//	E2B_API_KEY        -> apiKey
 	//	E2B_DOMAIN         -> domain
 	//	E2B_TEMPLATE       -> template (optional; picked from the cluster when unset)
-	//	E2B_VOLUME_API_URL -> volume content API base URL (optional, e.g. a
-	//	                      port-forward; otherwise derived from the domain)
 	defaultAPIKey = "your-apiKey"
 	defaultDomain = "your.domain.com"
 	// mountPath is where the volume is mounted inside the sandbox. A path of
@@ -51,8 +49,15 @@ func main() {
 	keep := flag.Bool("keep", false, "keep the created volume and sandbox instead of cleaning them up")
 	flag.Parse()
 
-	ctx := context.Background()
+	if err := run(context.Background(), *keep); err != nil {
+		log.Fatal(err)
+	}
+}
 
+// run executes the example and returns the first fatal error, so the deferred
+// cleanup in this function runs before main exits; log.Fatal inside would skip
+// it and leak the volumes.
+func run(ctx context.Context, keep bool) error {
 	apiKey := envOr("E2B_API_KEY", defaultAPIKey)
 	domain := envOr("E2B_DOMAIN", defaultDomain)
 	// E2B_TEMPLATE is optional: when unset, a template is picked from the
@@ -62,24 +67,18 @@ func main() {
 	volumeName := fmt.Sprintf("go-sdk-example-%d", time.Now().UnixNano())
 
 	fmt.Println("========== E2B Volume Go SDK Example ==========")
-	fmt.Printf("Config: domain=%s, template=%s, volumeAPIURL=%q\n",
-		domain, envOr("E2B_TEMPLATE", "(auto)"), os.Getenv("E2B_VOLUME_API_URL"))
+	fmt.Printf("Config: domain=%s, template=%s\n", domain, envOr("E2B_TEMPLATE", "(auto)"))
 
 	// ========== 1. Connection Configuration ==========
 	configOpts := []sandbox.ConnectionConfigOption{
 		sandbox.WithAPIKey(apiKey),
 		sandbox.WithDomain(domain),
 	}
-	// NewConnectionConfig already reads E2B_VOLUME_API_URL; WithVolumeAPIURL
-	// is the explicit form, shown here so the option is exercised.
-	if volumeAPIURL := os.Getenv("E2B_VOLUME_API_URL"); volumeAPIURL != "" {
-		configOpts = append(configOpts, sandbox.WithVolumeAPIURL(volumeAPIURL))
-	}
 	if template == "" {
 		fmt.Println("\n--- No E2B_TEMPLATE set, picking a template ---")
 		template = pickTemplate(ctx, sandbox.NewConnectionConfig(configOpts...), "")
 		if template == "" {
-			log.Fatalf("No template available for this API key")
+			return errors.New("no template available for this API key")
 		}
 		fmt.Printf("    Using template %s\n", template)
 	}
@@ -96,9 +95,9 @@ func main() {
 	demonstrateControlPlaneErrors(ctx, volApi, configOpts)
 
 	fmt.Printf("\n--- Creating volume: %s ---\n", volumeName)
-	vol, err := volApi.Create(ctx, volumeName)
+	vol, err := volApi.Create(ctx, volumeName, nil)
 	if err != nil {
-		log.Fatalf("Failed to create volume: %v", err)
+		return fmt.Errorf("failed to create volume: %w", err)
 	}
 	fmt.Printf("Created volume: id=%s, name=%s, domain=%q\n", vol.VolumeID, vol.Name, vol.Domain)
 
@@ -112,18 +111,15 @@ func main() {
 	}
 
 	// A Volume can be rebuilt locally from persisted id/name/token/domain
-	// without a control plane call.
+	// without a control plane call. Its content methods are unsupported on
+	// this server (ErrVolumeContentUnsupported), so only the handle is shown.
 	local := sandbox.NewVolume(vol.VolumeID, vol.Name, vol.Token, vol.Domain, sandbox.NewConnectionConfig(configOpts...))
-	if exists, err := local.Exists(ctx, "data"); err != nil {
-		fmt.Printf("Error from locally built volume: %v\n", err)
-	} else {
-		fmt.Printf("Locally built volume: id=%s, data/ exists=%v\n", local.VolumeID, exists)
-	}
+	fmt.Printf("Locally built volume: id=%s, name=%s\n", local.VolumeID, local.Name)
 
 	// Register the cleanup before anything else can fail, so the first
 	// volume is destroyed even when the second Create fails.
 	var volB *sandbox.Volume
-	if !*keep {
+	if !keep {
 		defer func() {
 			fmt.Println("\n--- Cleaning up ---")
 			for _, v := range []*sandbox.Volume{vol, volB} {
@@ -139,9 +135,9 @@ func main() {
 	// A second volume, mounted next to the first one, shows that each mount
 	// is isolated to its own volume.
 	fmt.Printf("\n--- Creating second volume: %s-b ---\n", volumeName)
-	volB, err = volApi.Create(ctx, volumeName+"-b")
+	volB, err = volApi.Create(ctx, volumeName+"-b", nil)
 	if err != nil {
-		log.Fatalf("Failed to create second volume: %v", err)
+		return fmt.Errorf("failed to create second volume: %w", err)
 	}
 	fmt.Printf("Created volume: id=%s, name=%s\n", volB.VolumeID, volB.Name)
 
@@ -164,18 +160,18 @@ func main() {
 		// CSI-enabled template, hence the preference for "-csi-".
 		picked := pickTemplate(ctx, sandbox.NewConnectionConfig(configOpts...), template)
 		if picked == "" {
-			return
+			return errors.New("no alternative template available for the sandbox")
 		}
 		fmt.Printf("    Retrying with template %s\n", picked)
 		sb, err = createSandboxWithVolume(ctx, picked, vol, volB, configOpts)
 		if err != nil {
 			printCreateSandboxError(err)
-			return
+			return err
 		}
 		template = picked
 	}
 	fmt.Printf("Created sandbox: %s (template %s, volumes mounted at %s and %s)\n", sb.SandboxID(), template, mountPath, mountPathB)
-	if !*keep {
+	if !keep {
 		defer func() {
 			killed, err := sb.Kill(ctx)
 			fmt.Printf("Sandbox %s killed: %v (err: %v)\n", sb.SandboxID(), killed, err)
@@ -196,17 +192,21 @@ func main() {
 	runInSandbox(ctx, sb, fmt.Sprintf("echo marker > %s/marker.txt && ls -la %s/", mountPath, mountPath))
 	runInSandbox(ctx, sb, fmt.Sprintf("cat %s-b/marker.txt", mountPath))
 
-	// The file written through the volume API must be visible inside the sandbox.
-	fmt.Println("\n[1] Reading the volume file from inside the sandbox")
-	runInSandbox(ctx, sb, fmt.Sprintf("cat %s/data/hello.txt", mountPath))
+	// The content checks need the volume content API, which the Agents server
+	// does not serve yet; the mounts alone are checked without it.
+	if contentOK {
+		// The file written through the volume API must be visible inside the sandbox.
+		fmt.Println("\n[1] Reading the volume file from inside the sandbox")
+		runInSandbox(ctx, sb, fmt.Sprintf("cat %s/data/hello.txt", mountPath))
 
-	// And a file written inside the sandbox must be readable through the volume API.
-	fmt.Println("\n[2] Writing a file inside the sandbox and reading it through the volume API")
-	runInSandbox(ctx, sb, fmt.Sprintf("echo from-sandbox > %s/from-sandbox.txt", mountPath))
-	if data, err := vol.ReadFile(ctx, "from-sandbox.txt"); err != nil {
-		fmt.Printf("    Error reading through the volume API: %v\n", err)
-	} else {
-		fmt.Printf("    Read through the volume API: %q\n", strings.TrimSpace(string(data)))
+		// And a file written inside the sandbox must be readable through the volume API.
+		fmt.Println("\n[2] Writing a file inside the sandbox and reading it through the volume API")
+		runInSandbox(ctx, sb, fmt.Sprintf("echo from-sandbox > %s/from-sandbox.txt", mountPath))
+		if data, err := vol.ReadFile(ctx, "from-sandbox.txt"); err != nil {
+			fmt.Printf("    Error reading through the volume API: %v\n", err)
+		} else {
+			fmt.Printf("    Read through the volume API: %q\n", strings.TrimSpace(string(data)))
+		}
 	}
 
 	// ========== 5. Reconnect by ID ==========
@@ -228,6 +228,7 @@ func main() {
 	}
 
 	fmt.Println("\n========== Example completed ==========")
+	return nil
 }
 
 // listVolumes prints all volumes of the team.
@@ -281,7 +282,9 @@ func demonstrateControlPlaneErrors(ctx context.Context, volApi *sandbox.VolumeAp
 
 // demonstrateContentOperations exercises the Volume content API surface. It
 // reports whether the volume API accepted the writes, so the caller can tell
-// an unavailable content API from a failing one.
+// an unavailable content API from a failing one. The Agents server does not
+// serve the content API yet, so every call currently returns
+// sandbox.ErrVolumeContentUnsupported and the function reports false.
 func demonstrateContentOperations(ctx context.Context, vol *sandbox.Volume) bool {
 	// 1. Create a directory without options (parents must exist).
 	fmt.Println("\n[1] Creating directory: plain")

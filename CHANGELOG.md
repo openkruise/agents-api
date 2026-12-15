@@ -61,25 +61,28 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
     `Destroy`, by its `volumeID` (not by name).
   - `Volume` content operations: `GetInfo`, `Exists`, `List`, `MakeDir`,
     `UpdateMetadata`, `Remove`, `ReadFile`, `ReadFileStream`, `WriteFile`,
-    `WriteFileStream`. `VolumeApi.List` returns `[]VolumeInfo` and yields an
-    empty slice when the response body is `null` or empty.
+    `WriteFileStream`. The Agents server does not serve the volume content
+    API (`/volumecontent`) yet, so the methods keep the official surface and
+    return `ErrVolumeContentUnsupported` without sending a request.
+    `VolumeApi.List` returns `[]VolumeInfo` and yields an empty slice when
+    the response body is `null` or empty.
   - Errors: `VolumeError` (with `StatusCode` and `Message`),
     `VolumeNotFoundError`, `VolumePathNotFoundError`; 401/429/503 map to the
     new `AuthenticationError`/`RateLimitError`/`ServiceBusyError`, which this
     change introduces for the volume surface (the sandbox paths keep their
     existing `fmt.Errorf` errors).
-  - Storage options for `Create`: `WithVolumeStorageClass`,
-    `WithVolumeAccessMode`, `WithVolumeSize`, `WithVolumeWaitSuccessSeconds`,
-    sent as the Agents `x-e2b-kruise-volume-*` headers; unset options are
-    omitted. The server fills an omitted size or access mode only from the
-    StorageClass annotations `e2b.agents.kruise.io/default-volume-size` and
+  - Storage options for `Create` are passed as the raw Agents
+    `x-e2b-kruise-volume-*` headers through its `headers map[string]string`
+    parameter, like the Python SDK (`x-e2b-kruise-volume-size`,
+    `-storage-class`, `-access-mode`, `-wait-success-seconds`); a header
+    left out is omitted, `nil` sends none. The server fills an omitted size
+    or access mode only from the StorageClass annotations
+    `e2b.agents.kruise.io/default-volume-size` and
     `e2b.agents.kruise.io/default-volume-access-mode`, and the access mode is
     required: a `Create` without either the header or the annotation fails
     with 400. Only `Immediate`-binding StorageClasses are supported.
-  - `WithVolumeAPIURL` and the `E2B_VOLUME_API_URL` environment variable set
-    the base URL of the volume content API explicitly.
   - Two runnable examples: `examples/volume-example` (create → mount into
-    a sandbox → read/write → reconnect by ID → destroy) and
+    a sandbox → reconnect by ID → destroy) and
     `examples/volume-subpath-example` (the same volume mounted three times
     through different subPaths). Both pick a CSI-enabled template from
     `GET /templates` when `E2B_TEMPLATE` is unset, since volume mounts

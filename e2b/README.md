@@ -21,7 +21,7 @@ e2b/
 ├── api/                              #   OpenAPI-generated REST client (sandbox management)
 ├── sandbox.go                        #   Sandbox struct: Create / Connect / Pause / Kill
 ├── sandbox_api.go                    #   Low-level REST client (SandboxApi): List / GetInfo / Kill / ...
-├── volume.go                         #   VolumeApi (Create / Connect / List / Destroy) + Volume content operations
+├── volume.go                         #   VolumeApi (Create / Connect / List / Destroy) + Volume content operation stubs
 ├── errors.go                         #   Typed errors: AuthenticationError / RateLimitError / VolumeError / ...
 └── config.go                         #   ConnectionConfig: Protocol / Scheme / Domain / API URL
 ```
@@ -109,7 +109,6 @@ Applied via `e2b.NewConnectionConfig(opts...)` or embedded in `Create/Connect` w
 | `WithProtocol(p Protocol)`            | Routing protocol, defaults to `ProtocolNative`                 |
 | `WithAPIURL(url string)`              | **Highest priority**: directly overrides API base URL          |
 | `WithSandboxBaseURL(url string)`      | **Highest priority**: directly overrides sandbox envd base URL |
-| `WithVolumeAPIURL(url string)`       | Base URL of the volume content API (`E2B_VOLUME_API_URL`); defaults to `https://api.<volume domain>` (BYOC) or the API URL |
 | `WithCodeInterpreterPort(port int)`   | Code interpreter port, defaults to `49999`                     |
 | `WithRequestTimeout(d time.Duration)` | Timeout for single requests (list/kill/sendInput); also limits how long Start/ConnectToProcess wait for a command to start. Default 60s. 0 disables single-request timeouts — the wait for a command to start then still falls back to the 60s default |
 | `WithHTTPClient(client *http.Client)` | Custom HTTP client for API requests                            |
@@ -275,9 +274,9 @@ fmt.Printf("Total: %d sandboxes\n", len(allSandboxes))
 
 ## Volumes (VolumeApi / Volume)
 
-Volumes are persistent filesystems that can be mounted into sandboxes. The API follows the official E2B SDK's `Volume`: `VolumeApi` manages the volume lifecycle on the control plane, and a `Volume` instance operates on the volume content through the volume content API — no running sandbox is needed for content operations.
+Volumes are persistent filesystems that can be mounted into sandboxes. The API follows the official E2B SDK's `Volume`: `VolumeApi` manages the volume lifecycle on the control plane (`/volumes`), and a `Volume` instance carries the volume content operations of the official surface — which the Agents server does not serve yet (see [Volume Content Methods](#volume-content-methods)).
 
-Full example: [examples/volume-example](../examples/volume-example) (create → content operations → mount into a sandbox and verify → reconnect → destroy; `-keep` leaves the volume and sandbox running). Mounting one volume several times with different subPaths: [examples/volume-subpath-example](../examples/volume-subpath-example).
+Full example: [examples/volume-example](../examples/volume-example) (create → mount into a sandbox and verify → reconnect → destroy; `-keep` leaves the volume and sandbox running). Mounting one volume several times with different subPaths: [examples/volume-subpath-example](../examples/volume-subpath-example).
 
 ```go
 volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(
@@ -285,12 +284,13 @@ volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(
 	e2b.WithDomain("example.com"),
 ))
 
-// Create a volume and write a file into it
-vol, err := volApi.Create(ctx, "my-vol")
+// Create a volume. headers carries the Agents storage options as the raw
+// x-e2b-kruise-volume-* headers, like the Python SDK; nil sends none.
+vol, err := volApi.Create(ctx, "my-vol", map[string]string{
+	"x-e2b-kruise-volume-size":        "10Gi",
+	"x-e2b-kruise-volume-access-mode": "ReadWriteMany",
+})
 if err != nil {
-	log.Fatal(err)
-}
-if _, err := vol.WriteFile(ctx, "data/hello.txt", []byte("Hello, volume!"), nil); err != nil {
 	log.Fatal(err)
 }
 
@@ -327,31 +327,39 @@ Every method accepts per-call `ConnectionConfigOption` overrides (`opts ...Conne
 
 | Method                                                      | Description                                                                                   |
 |-------------------------------------------------------------|-----------------------------------------------------------------------------------------------|
-| `Create(ctx, name, opts...) (*Volume, error)`               | Create a volume (official: `Volume.create`); accepts the Agents storage options below |
+| `Create(ctx, name, headers, opts...) (*Volume, error)`     | Create a volume (official: `Volume.create`); `headers map[string]string` carries the Agents storage options below, `nil` sends none |
 | `Connect(ctx, volumeID, opts...) (*Volume, error)`          | Connect to an existing volume by ID, resolved through `GET /volumes/{volumeID}` (official: `Volume.connect`); 404 returns `*VolumeNotFoundError` |
 | `GetInfo(ctx, volumeID, opts...) (*VolumeAndToken, error)`  | Volume info + token; 404 returns `*VolumeNotFoundError` (official: `Volume.getInfo`)            |
 | `List(ctx, opts...) ([]VolumeInfo, error)`                  | List all volumes; a null or empty body yields an empty list (official: `Volume.list`) |
 | `Destroy(ctx, volumeID, opts...) (bool, error)`             | Delete a volume; returns `false, nil` when it does not exist (official: `Volume.destroy`)       |
 
-Agents storage options for `Create` (the `x-e2b-kruise-volume-*` extension headers). A header left out is filled from the StorageClass annotations `e2b.agents.kruise.io/default-volume-size` and `e2b.agents.kruise.io/default-volume-access-mode` when they exist; the access mode is required, so a `Create` without either the header or the annotation fails with 400, as does an omitted size without its annotation. An explicit zero or negative size is rejected, and only StorageClasses with the `Immediate` binding mode are supported (`WaitForFirstConsumer` is rejected):
+Agents storage options for `Create` are passed as the raw `x-e2b-kruise-volume-*` extension headers, like the Python SDK — there is no dedicated option per header. A header left out is filled from the StorageClass annotations `e2b.agents.kruise.io/default-volume-size` and `e2b.agents.kruise.io/default-volume-access-mode` when they exist; the access mode is required, so a `Create` without either the header or the annotation fails with 400, as does an omitted size without its annotation. An explicit zero or negative size is rejected, and only StorageClasses with the `Immediate` binding mode are supported (`WaitForFirstConsumer` is rejected):
 
-| Option                                        | Header                                     | Meaning                                                        |
-|-----------------------------------------------|--------------------------------------------|----------------------------------------------------------------|
-| `WithVolumeStorageClass(name)`                | `x-e2b-kruise-volume-storage-class`        | StorageClass to use; empty resolves the Agents default class   |
-| `WithVolumeAccessMode(mode)`                  | `x-e2b-kruise-volume-access-mode`          | `ReadWriteOnce`, `ReadOnlyMany`, `ReadWriteMany`, `ReadWriteOncePod` |
-| `WithVolumeSize(size)`                        | `x-e2b-kruise-volume-size`                 | PVC size as a Kubernetes quantity, e.g. `"10Gi"`              |
-| `WithVolumeWaitSuccessSeconds(seconds)`       | `x-e2b-kruise-volume-wait-success-seconds` | How long to wait for the PVC to bind; 0 uses the server default |
+| Header                                             | Meaning                                                                 |
+|----------------------------------------------------|-------------------------------------------------------------------------|
+| `x-e2b-kruise-volume-storage-class`                | StorageClass to use; empty resolves the Agents default class             |
+| `x-e2b-kruise-volume-access-mode`                  | `ReadWriteOnce`, `ReadOnlyMany`, `ReadWriteMany`, `ReadWriteOncePod`   |
+| `x-e2b-kruise-volume-size`                         | PVC size as a Kubernetes quantity, e.g. `"10Gi"`                       |
+| `x-e2b-kruise-volume-wait-success-seconds`         | How long to wait for the PVC to bind; 0 uses the server default         |
 
 ```go
-vol, err := volApi.Create(ctx, "my-volume",
-	e2b.WithVolumeStorageClass("standard"), e2b.WithVolumeAccessMode("ReadWriteMany"), e2b.WithVolumeSize("10Gi"))
+vol, err := volApi.Create(ctx, "my-volume", map[string]string{
+	"x-e2b-kruise-volume-storage-class":        "standard",
+	"x-e2b-kruise-volume-access-mode":          "ReadWriteMany",
+	"x-e2b-kruise-volume-size":                 "10Gi",
+	"x-e2b-kruise-volume-wait-success-seconds": "30",
+})
 ```
+
+The headers are sent on the `POST /volumes` request; per-call connection overrides still go through the trailing `opts ...ConnectionConfigOption`.
 
 `Volume` holds `VolumeID`, `Name`, `Token`, `Domain` (BYOC content host) and is also constructible locally with `NewVolume(volumeID, name, token, domain string, config *ConnectionConfig)` — the official `new Volume(...)` constructor, without an API call.
 
 ### Volume Content Methods
 
-| Method                                                                                             | Description                                                                              |
+The Agents server does not serve the volume content API (`/volumecontent`) yet. The methods below keep the official E2B surface so that callers can be written against it, but every call returns `e2b.ErrVolumeContentUnsupported` (`errors.Is`) without sending a request:
+
+| Method                                                                                             | Official behaviour (once the server serves the content API)                          |
 |----------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------|
 | `GetInfo(ctx, path, opts...) (*VolumeEntryStat, error)`                                            | File/directory info; 404 returns `*VolumePathNotFoundError`                              |
 | `Exists(ctx, path, opts...) (bool, error)`                                                        | Whether the path exists; `false, nil` when missing                                       |
@@ -379,7 +387,7 @@ type VolumeWriteOpts struct {
 }
 
 type VolumeReadOpts struct {
-    StreamIdleTimeout *time.Duration // ReadFileStream: fail when no chunk arrives within this window; nil = file timeout (1 hour, or the request timeout passed to the call), 0 = disabled
+    StreamIdleTimeout *time.Duration // ReadFileStream: reserved by the official surface; the content API is not served yet
 }
 ```
 
@@ -387,7 +395,7 @@ type VolumeReadOpts struct {
 
 ### Errors
 
-Volume failures are returned as typed errors, following the official error hierarchy:
+Volume failures are returned as typed errors, following the official error hierarchy. The control plane currently produces the first four rows and `*VolumeError`; `*VolumePathNotFoundError` is part of the reserved content surface:
 
 | HTTP            | Error type                                       |
 |-----------------|--------------------------------------------------|
@@ -413,17 +421,14 @@ if volErr, ok := e2b.AsVolumeError(err); ok {
 }
 ```
 
-### Timeouts and Content API URL
+### Timeouts
 
-- Metadata operations (info / list / mkdir / remove) use the request timeout (default 60s). A custom `WithHTTPClient` client is used as is for them, so its own timeouts apply.
-- Buffered file read/write default to 1 hour (official: `FILE_TIMEOUT_MS`). Like the official SDK, the connection-wide `WithRequestTimeout` does not apply to file requests; only a timeout passed to the call itself (official: `opts.requestTimeoutMs`) overrides it, e.g. `vol.ReadFile(ctx, "a.txt", e2b.WithRequestTimeout(5*time.Minute))`.
-- `WriteFileStream` carries no client-side timeout (official behaviour) — cancel it through `ctx`.
-- `ReadFileStream` is bounded per chunk by `StreamIdleTimeout` (default: the file timeout, i.e. 1 hour or the request timeout passed to the call; `0` disables it); the request timeout only bounds the wait for the response headers. The timer only runs while a read waits for data; when it fires the read fails with a `*VolumeStreamIdleTimeoutError` (`"Stream idle for <ms>ms"`, `errors.As`), distinguishable from a caller-side `ctx` cancellation.
-- The content API base URL is resolved in the official order: `WithVolumeAPIURL` / `E2B_VOLUME_API_URL` → `https://api.<volume domain>` when the volume lives on a custom (BYOC) cluster → the API URL.
+- Control plane requests (`Create`, `Connect`, `GetInfo`, `List`, `Destroy`) are bounded by the request timeout (default 60s), per-call overridable with `WithRequestTimeout`. A custom `WithHTTPClient` client is used as is, so its own timeouts apply.
+- Content methods send no request, so no timeout applies to them.
 
 Differences from the official JS SDK: `ReadFile` returns `[]byte` (the official `format: "blob"` has no Go counterpart; `text` / `bytes` both map to `ReadFile`, `stream` to `ReadFileStream`), the same as the official Python SDK.
 
-> Platform note (OpenKruise Agents): the volume API is served only when the controller runs with `--e2b-enable-volume-api`; the current upstream does not serve the `/volumecontent` routes, returns an empty volume token, and does not return `volumeMounts` in sandbox detail/list responses, so content operations need a deployment that provides them. On Agents, `Connect` and `GetInfo` only resolve a volume by its ID (a name yields `VolumeNotFoundError`), whereas the official control plane accepts either. Mounting volumes into sandboxes works on the current upstream but needs a CSI-enabled template; the official default template name (`code-interpreter`) may not exist on a given cluster, so pick one from `GET /templates`.
+> Platform note (OpenKruise Agents): the volume API is served only when the controller runs with `--e2b-enable-volume-api`; the current upstream does not serve the `/volumecontent` routes, returns an empty volume token, and does not return `volumeMounts` in sandbox detail/list responses. The SDK therefore keeps the content methods as stubs returning `ErrVolumeContentUnsupported`; read and write volume files through a sandbox the volume is mounted in. On Agents, `Connect` and `GetInfo` only resolve a volume by its ID (a name yields `VolumeNotFoundError`), whereas the official control plane accepts either. Mounting volumes into sandboxes works on the current upstream but needs a CSI-enabled template; the official default template name (`code-interpreter`) may not exist on a given cluster, so pick one from `GET /templates`.
 
 ---
 
