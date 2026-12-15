@@ -3,7 +3,9 @@ package e2b
 import (
 	"fmt"
 	"net/http"
+	"net/textproto"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -133,7 +135,10 @@ func WithDebug(debug bool) ConnectionConfigOption {
 	}
 }
 
-// WithRequestTimeout sets the request timeout.
+// WithRequestTimeout sets the request timeout; 0 leaves the requests without
+// one, so only their context cancels them. Create on VolumeApi adds the time
+// the server may wait for the PVC to bind to a positive timeout (see
+// WithHeaders) and keeps 0 as it is.
 func WithRequestTimeout(timeout time.Duration) ConnectionConfigOption {
 	return func(c *ConnectionConfig) {
 		c.RequestTimeout = timeout
@@ -180,6 +185,48 @@ func WithHTTPClient(httpClient *http.Client) ConnectionConfigOption {
 	return func(c *ConnectionConfig) {
 		c.HTTPClient = httpClient
 	}
+}
+
+// WithHeaders sets additional headers to send with the requests, on top of
+// the headers already configured (a per-call header wins over a configured
+// one with the same name, compared case-insensitively: the keys are
+// canonicalized on merge, so a configured X-E2b-Kruise-Volume-Size and a
+// per-call x-e2b-kruise-volume-size do not end up as two headers; within one
+// map the spelling that sorts last wins, so the result never depends on the
+// map iteration order). It is the
+// Go counterpart of the official "headers" connection option; the Agents
+// storage options of VolumeApi.Create are passed this way, as the raw
+// x-e2b-kruise-volume-* headers. The headers are sent on the volume control
+// plane and on the envd runtime requests, not on the sandbox control plane
+// (sandbox create/kill/list), which only carries the authentication.
+func WithHeaders(headers map[string]string) ConnectionConfigOption {
+	return func(c *ConnectionConfig) {
+		if len(headers) == 0 {
+			return
+		}
+		merged := canonicalHeaders(c.Headers)
+		for k, v := range canonicalHeaders(headers) {
+			merged[k] = v
+		}
+		c.Headers = merged
+	}
+}
+
+// canonicalHeaders returns a copy of headers under canonical header names.
+// Header names are case-insensitive but map keys are not, so one map may hold
+// a name in two spellings; the spelling that sorts last wins, which makes the
+// outcome the same whatever the map iteration order is.
+func canonicalHeaders(headers map[string]string) map[string]string {
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make(map[string]string, len(headers))
+	for _, k := range keys {
+		out[textproto.CanonicalMIMEHeaderKey(k)] = headers[k]
+	}
+	return out
 }
 
 // GetAPIURL returns the base API URL.
@@ -307,4 +354,46 @@ func (c *ConnectionConfig) NewAPIClient() *api.APIClient {
 		c.apiClient = api.NewAPIClient(cfg)
 	})
 	return c.apiClient
+}
+
+// withOptions returns a copy of c with the given options applied, for
+// per-call connection overrides. The copy is made field by field on purpose:
+// a shallow copy would carry apiClientOnce (a sync.Once, which go vet flags
+// as a lock copy) and share the OpenAPI client, so overrides could leak into
+// the base config. When a field is added to ConnectionConfig, add it here as
+// well. Headers is cloned for the same reason: an option mutating the map must
+// not affect the base config.
+func (c *ConnectionConfig) withOptions(opts ...ConnectionConfigOption) *ConnectionConfig {
+	if len(opts) == 0 {
+		return c
+	}
+	var headers map[string]string
+	if c.Headers != nil {
+		headers = make(map[string]string, len(c.Headers))
+		for k, v := range c.Headers {
+			headers[k] = v
+		}
+	}
+	derived := &ConnectionConfig{
+		APIKey:              c.APIKey,
+		AccessToken:         c.AccessToken,
+		Domain:              c.Domain,
+		Scheme:              c.Scheme,
+		Protocol:            c.Protocol,
+		APIURL:              c.APIURL,
+		SandboxBaseURL:      c.SandboxBaseURL,
+		Debug:               c.Debug,
+		RequestTimeout:      c.RequestTimeout,
+		RuntimePort:         c.RuntimePort,
+		CodeInterpreterPort: c.CodeInterpreterPort,
+		Headers:             headers,
+		HTTPClient:          c.HTTPClient,
+	}
+	for _, opt := range opts {
+		// A nil option is skipped rather than called: it would panic.
+		if opt != nil {
+			opt(derived)
+		}
+	}
+	return derived
 }

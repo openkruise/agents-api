@@ -50,6 +50,56 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
 
 ### Added
 
+- Go: E2B Volume support in the `e2b` package (`e2b/volume.go`,
+  `e2b/errors.go`). The public shape follows the official E2B JS SDK;
+  where the OpenKruise Agents control plane differs, the SDK follows
+  Agents.
+  - `VolumeApi` — control plane: `Create`, `Connect`, `GetInfo`, `List`,
+    `Destroy`. Every method accepts per-call `ConnectionConfigOption`s.
+    `Connect` returns a `*Volume` and `GetInfo` the raw `*VolumeAndToken`;
+    both resolve the volume through `GET /volumes/{volumeID}`, like
+    `Destroy`, by its `volumeID` (not by name).
+  - `Volume`: the handle to a volume (`VolumeID`, `Name`, `Token`,
+    `Domain`), obtained from `VolumeApi.Create`/`Connect` or built locally
+    with `NewVolume`. The volume content operations of the official SDK
+    (reading, writing and listing files) are not part of this release: the
+    Agents server does not serve the volume content API (`/volumecontent`)
+    yet, so they will be added together with those routes.
+    `VolumeApi.List` returns `[]VolumeInfo` and yields an empty slice when
+    the response body is `null` or empty (any 2xx status).
+  - Errors: `VolumeError` (with `StatusCode` and `Message`) and
+    `VolumeNotFoundError`; 401/429/503 map to the new
+    `AuthenticationError`/`RateLimitError`/`ServiceBusyError`, which this
+    change introduces for the volume surface (the sandbox paths keep their
+    existing `fmt.Errorf` errors).
+  - Storage options for `Create` are passed as the raw Agents
+    `x-e2b-kruise-volume-*` headers through the new `WithHeaders`
+    connection option (the Go counterpart of the official `headers`
+    connection option: `x-e2b-kruise-volume-size`, `-storage-class`,
+    `-access-mode`, `-wait-success-seconds`); a header left out is omitted, and header names are compared case-insensitively, so a per-call header replaces a configured one with the same name in another spelling. The headers are sent on the volume control plane and on envd runtime requests, not on the sandbox control plane; on runtime requests the custom names are lower-cased and replace the default headers that differ from them in case only (such as `E2b-Sandbox-Port`, or `authorization` over `Authorization`), so none of them is sent twice. The server fills an omitted size or access
+    mode only from the StorageClass annotations
+    `e2b.agents.kruise.io/default-volume-size` and
+    `e2b.agents.kruise.io/default-volume-access-mode`; a positive request
+    timeout of `Create` is extended by the PVC wait the server applies (its
+    default of 60s when `x-e2b-kruise-volume-wait-success-seconds` is omitted,
+    empty or not positive, the header value otherwise), so the call outlives
+    the server-side wait and the caller still learns the volume ID to clean
+    it up. That timeout is a share of the whole call rather than a limit on
+    it, and a zero one keeps `Create` without a timeout as before. The access mode is
+    required: a `Create` without either the header or the annotation fails
+    with 400. Only `Immediate`-binding StorageClasses are supported.
+  - Two runnable examples: `examples/volume-example` (create → mount into
+    a sandbox → reconnect by ID → destroy) and
+    `examples/volume-subpath-example` (the same volume mounted three times
+    through different subPaths). Both pick a CSI-enabled template from
+    `GET /templates` when `E2B_TEMPLATE` is unset, since volume mounts
+    need one and the official default template name may not exist on a
+    given Agents cluster. Both take the storage options as optional flags
+    (`-storage-class`, `-access-mode`, `-size`, `-wait-success-seconds`);
+    without them the volume is created from the StorageClass Agents marks
+    as default (not the Kubernetes default StorageClass). `volume-example`
+    checks the 401 mapping only with `-check-auth`, since a cluster with API
+    key authentication disabled handles an invalid key as an anonymous user.
 - Java: the first behavior test suite for the command paths
   (`CommandsTest`, runtime/java and its embedded copy in e2b/java). An
   in-process mock envd speaking the same Connect Protocol wire format as
@@ -173,6 +223,10 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
 
 ### Fixed
 
+- Go: `e2b.Create` no longer double-prefixes a failed sandbox creation.
+  `CreateSandbox` already wraps the error with `"failed to create sandbox: "`, so the former additional prefix produced the doubled
+  `"failed to create sandbox: failed to create sandbox: ..."` seen by
+  callers. Callers matching on the error string see a single prefix now.
 - Go: `Commands.Start` and `Commands.ConnectToProcess` now run on the
   streaming client (see `Commands.StreamRPC` in Added). Previously both
   used the single-request client, whose overall HTTP timeout cut any long-running
