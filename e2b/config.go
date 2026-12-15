@@ -135,7 +135,10 @@ func WithDebug(debug bool) ConnectionConfigOption {
 	}
 }
 
-// WithRequestTimeout sets the request timeout.
+// WithRequestTimeout sets the request timeout; 0 leaves the requests without
+// one, so only their context cancels them. Create on VolumeApi adds the time
+// the server may wait for the PVC to bind to a positive timeout (see
+// WithHeaders) and keeps 0 as it is.
 func WithRequestTimeout(timeout time.Duration) ConnectionConfigOption {
 	return func(c *ConnectionConfig) {
 		c.RequestTimeout = timeout

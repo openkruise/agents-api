@@ -110,7 +110,7 @@ Applied via `e2b.NewConnectionConfig(opts...)` or embedded in `Create/Connect` w
 | `WithAPIURL(url string)`              | **Highest priority**: directly overrides API base URL          |
 | `WithSandboxBaseURL(url string)`      | **Highest priority**: directly overrides sandbox envd base URL |
 | `WithCodeInterpreterPort(port int)`   | Code interpreter port, defaults to `49999`                     |
-| `WithRequestTimeout(d time.Duration)` | Timeout for single requests (list/kill/sendInput); also limits how long Start/ConnectToProcess wait for a command to start. Default 60s. 0 disables single-request timeouts — the wait for a command to start then still falls back to the 60s default |
+| `WithRequestTimeout(d time.Duration)` | Timeout for single requests (list/kill/sendInput); also limits how long Start/ConnectToProcess wait for a command to start. Default 60s. 0 disables single-request timeouts — the wait for a command to start then still falls back to the 60s default. `Create` on `VolumeApi` adds the server-side PVC wait to a positive timeout, so that value is a share of the whole call's budget, not a limit on it; 0 keeps `Create` without a timeout too |
 | `WithHTTPClient(client *http.Client)` | Custom HTTP client for API requests                            |
 | `WithHeaders(headers map[string]string)` | Additional request headers, merged over the configured ones (names compared case-insensitively); sent on the volume control plane and on envd runtime requests, not on the sandbox control plane (create/kill/list sandboxes). The Agents storage options of `VolumeApi.Create` are passed this way |
 
@@ -343,7 +343,7 @@ Agents storage options for `Create` are passed as the raw `x-e2b-kruise-volume-*
 | `x-e2b-kruise-volume-storage-class`                | StorageClass to use; empty resolves the class Agents marks as default (not the Kubernetes default class) |
 | `x-e2b-kruise-volume-access-mode`                  | `ReadWriteOnce`, `ReadOnlyMany`, `ReadWriteMany`, `ReadWriteOncePod`   |
 | `x-e2b-kruise-volume-size`                         | PVC size as a Kubernetes quantity, e.g. `"10Gi"`                       |
-| `x-e2b-kruise-volume-wait-success-seconds`         | How long to wait for the PVC to bind; 0 or a negative value uses the server default of 60s. The client timeout of `Create` is extended by the wait the server applies (60s by default), so the call does not give up before the server answers |
+| `x-e2b-kruise-volume-wait-success-seconds`         | How long to wait for the PVC to bind; 0, a negative or an empty value uses the server default of 60s. A positive `WithRequestTimeout` is extended by the wait the server applies (60s by default), so `Create` does not give up before the server answers; that value is a share of the whole call's budget, not a limit on it. With `WithRequestTimeout(0)` `Create` has no client timeout and is bounded by its context only |
 
 ```go
 vol, err := volApi.Create(ctx, "my-volume", e2b.WithHeaders(map[string]string{

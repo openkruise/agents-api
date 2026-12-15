@@ -417,8 +417,9 @@ func TestWithHeaders(t *testing.T) {
 
 // The Create timeout covers the server-side PVC wait on top of the request
 // timeout, following the server's own resolution: 60s when the wait header is
-// omitted or not positive, the header value when positive, nothing when the
-// server rejects the value before waiting.
+// omitted, empty or not positive (Go strips spaces and tabs from header
+// values on the wire, so the SDK trims them before parsing), the header value
+// when positive, nothing when the server rejects the value before waiting.
 func TestVolumeApiCreateTimeoutCoversWait(t *testing.T) {
 	cfg, mux := newVolumeTestServer(t)
 	mux.HandleFunc("/volumes", func(w http.ResponseWriter, r *http.Request) {
@@ -427,23 +428,58 @@ func TestVolumeApiCreateTimeoutCoversWait(t *testing.T) {
 	})
 	short := NewConnectionConfig(WithAPIKey("test-key"), WithAPIURL(cfg.GetAPIURL()), WithRequestTimeout(100*time.Millisecond))
 
-	// Omitted or not positive: the server waits its default 60s, so does the client.
-	for _, value := range []string{"", "0", "-5"} {
-		opts := []ConnectionConfigOption{}
-		if value != "" {
-			opts = append(opts, WithHeaders(map[string]string{"x-e2b-kruise-volume-wait-success-seconds": value}))
-		}
-		if _, err := NewVolumeApi(short).Create(context.Background(), "v", opts...); err != nil {
+	// Omitted: the server waits its default 60s, so does the client.
+	if _, err := NewVolumeApi(short).Create(context.Background(), "v"); err != nil {
+		t.Errorf("Create without wait header: %v", err)
+	}
+	// Empty or not positive: the server treats the value like an omitted
+	// header and waits its default 60s, so does the client.
+	for _, value := range []string{"", " ", "\t", "0", "-5"} {
+		if _, err := NewVolumeApi(short).Create(context.Background(), "v", WithHeaders(map[string]string{"x-e2b-kruise-volume-wait-success-seconds": value})); err != nil {
 			t.Errorf("Create with wait header %q: %v", value, err)
 		}
 	}
-	if _, err := NewVolumeApi(short).Create(context.Background(), "v", WithHeaders(map[string]string{"x-e2b-kruise-volume-wait-success-seconds": "1"})); err != nil {
-		t.Errorf("Create with a 1s wait: %v", err)
+	// A positive value, with or without the spaces Go strips on the wire.
+	for _, value := range []string{"1", " 1 "} {
+		if _, err := NewVolumeApi(short).Create(context.Background(), "v", WithHeaders(map[string]string{"x-e2b-kruise-volume-wait-success-seconds": value})); err != nil {
+			t.Errorf("Create with a %q wait: %v", value, err)
+		}
 	}
 	// A value the server rejects with 400 is not waited for, so the timeout
 	// stays at the request timeout.
 	if _, err := NewVolumeApi(short).Create(context.Background(), "v", WithHeaders(map[string]string{"x-e2b-kruise-volume-wait-success-seconds": "soon"})); err == nil {
 		t.Error("Create with a non-numeric wait header succeeded beyond the request timeout")
+	}
+}
+
+// Only a positive RequestTimeout is extended by the server-side wait: 0 keeps
+// the Create client without a timeout, as for the other requests, so a caller
+// that relies on its context alone is not cut off after the server default.
+func TestVolumeCreateClientTimeout(t *testing.T) {
+	wait := func(value string) ConnectionConfigOption {
+		return WithHeaders(map[string]string{"x-e2b-kruise-volume-wait-success-seconds": value})
+	}
+	for _, tc := range []struct {
+		name string
+		opts []ConnectionConfigOption
+		want time.Duration
+	}{
+		{"request timeout", []ConnectionConfigOption{WithRequestTimeout(5 * time.Second)}, 65 * time.Second},
+		{"zero request timeout", []ConnectionConfigOption{WithRequestTimeout(0)}, 0},
+		{"negative request timeout", []ConnectionConfigOption{WithRequestTimeout(-time.Second)}, -time.Second},
+		{"zero request timeout, wait header", []ConnectionConfigOption{WithRequestTimeout(0), wait("30")}, 0},
+		{"positive wait", []ConnectionConfigOption{WithRequestTimeout(5 * time.Second), wait(" 30 ")}, 35 * time.Second},
+		{"empty wait", []ConnectionConfigOption{WithRequestTimeout(5 * time.Second), wait("")}, 65 * time.Second},
+		{"rejected wait", []ConnectionConfigOption{WithRequestTimeout(5 * time.Second), wait("soon")}, 5 * time.Second},
+	} {
+		if got := NewConnectionConfig(tc.opts...).volumeCreateClient().Timeout; got != tc.want {
+			t.Errorf("%s: Create client timeout = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	custom := &http.Client{Timeout: 7 * time.Second}
+	if got := NewConnectionConfig(WithHTTPClient(custom), wait("30")).volumeCreateClient(); got != custom {
+		t.Errorf("Create with a custom HTTP client = %p, want the custom client %p", got, custom)
 	}
 }
 

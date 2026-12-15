@@ -254,31 +254,42 @@ func (c *ConnectionConfig) volumeMetadataClient() *http.Client {
 }
 
 // volumeCreateClient returns the client for Create: the request timeout plus
-// the time the server may wait for the PVC to bind, so the client outlives
-// the server-side wait and still has the request timeout for the rest of the
-// call. A custom HTTPClient is used untouched, like for the other requests.
+// the time the server waits for the PVC to bind, so the client outlives the
+// server-side wait and still has the request timeout for the rest of the
+// call. The wait is added to a positive RequestTimeout only: 0 keeps the
+// client without a timeout, as for the other requests, and a negative value
+// is passed on unchanged. A custom HTTPClient is used untouched, like for
+// the other requests.
 func (c *ConnectionConfig) volumeCreateClient() *http.Client {
 	if c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	return &http.Client{Timeout: c.RequestTimeout + time.Duration(c.volumeWaitSeconds())*time.Second}
+	timeout := c.RequestTimeout
+	if timeout > 0 {
+		timeout += time.Duration(c.volumeWaitSeconds()) * time.Second
+	}
+	return &http.Client{Timeout: timeout}
 }
 
 // volumeDefaultWaitSeconds is the time the Agents server waits for a PVC to
-// bind when x-e2b-kruise-volume-wait-success-seconds is omitted or not
-// positive (consts.DefaultWaitBoundPVCTimeout on the server).
+// bind when x-e2b-kruise-volume-wait-success-seconds is omitted, empty or
+// not positive (consts.DefaultWaitBoundPVCTimeout on the server).
 const volumeDefaultWaitSeconds = 60
 
 // volumeWaitSeconds returns the time the server waits for the PVC to bind
-// for this configuration, following the server's own resolution: a positive
-// x-e2b-kruise-volume-wait-success-seconds as given, otherwise the server
-// default of 60s. A value the server rejects (not a number) is answered
-// with 400 before any wait, so it adds nothing.
+// for this configuration, following the server's own resolution. Go strips
+// leading and trailing spaces and tabs from the header values it sends, so
+// the value is trimmed the same way first: what is then empty is treated by
+// the server as an omitted header, like 0 or a negative value, which means
+// the default of 60s; a positive value is waited for as given. A value the
+// server rejects (not a number) is answered with 400 before any wait, so it
+// adds nothing.
 func (c *ConnectionConfig) volumeWaitSeconds() int {
 	for k, v := range canonicalHeaders(c.Headers) {
 		if k == "X-E2b-Kruise-Volume-Wait-Success-Seconds" {
-			n, err := strconv.Atoi(strings.TrimSpace(v))
-			if err != nil {
+			v = strings.Trim(v, " \t")
+			n, err := strconv.Atoi(v)
+			if v != "" && err != nil {
 				return 0
 			}
 			if n > 0 {

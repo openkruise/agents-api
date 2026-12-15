@@ -106,7 +106,7 @@ func main() {
 | `WithAPIURL(url string)`              | **最高优先级**：直接覆盖 API base URL，绕过 Protocol/Domain 拼装 |
 | `WithSandboxBaseURL(url string)`      | **最高优先级**：直接覆盖 sandbox envd base URL              |
 | `WithCodeInterpreterPort(port int)`   | 代码解释器端口，默认 `49999`                              |
-| `WithRequestTimeout(d time.Duration)` | 单次请求（list/kill/sendInput）的超时；同时限制 Start/ConnectToProcess 等待命令启动的时长。默认 60s。0 禁用单次请求超时，等待命令启动则仍回退 60s 默认值                                  |
+| `WithRequestTimeout(d time.Duration)` | 单次请求（list/kill/sendInput）的超时；同时限制 Start/ConnectToProcess 等待命令启动的时长。默认 60s。0 禁用单次请求超时，等待命令启动则仍回退 60s 默认值。`VolumeApi.Create` 只对正的超时追加服务端等待 PVC 的时间，该值是整次调用预算的一部分，不是上限；0 时 `Create` 同样不设超时 |
 | `WithHTTPClient(client *http.Client)` | 自定义 HTTP 客户端用于 API 请求                            |
 | `WithHeaders(headers map[string]string)` | 附加请求头，合并到已配置的请求头之上（请求头名不区分大小写）；只随 volume 控制面请求和 envd 运行时请求发送，不会随 sandbox 控制面请求（创建/杀死/列出 sandbox）发送。`VolumeApi.Create` 的 Agents 存储选项通过它传入 |
 
@@ -336,7 +336,7 @@ sb, err := e2b.Create(ctx, "code-interpreter",
 | `x-e2b-kruise-volume-storage-class`                | 使用的 StorageClass；留空则解析 Agents 标记的默认类（不是 Kubernetes 默认类） |
 | `x-e2b-kruise-volume-access-mode`                  | `ReadWriteOnce`、`ReadOnlyMany`、`ReadWriteMany`、`ReadWriteOncePod` |
 | `x-e2b-kruise-volume-size`                         | PVC 容量，Kubernetes quantity 格式，如 `"10Gi"`             |
-| `x-e2b-kruise-volume-wait-success-seconds`         | 等待 PVC 绑定的秒数；0 或负数使用服务端默认的 60 秒。`Create` 的客户端超时会加上服务端实际采用的等待时间（默认 60 秒），不会在服务端返回前放弃 |
+| `x-e2b-kruise-volume-wait-success-seconds`         | 等待 PVC 绑定的秒数；0、负数或空值使用服务端默认的 60 秒。正的 `WithRequestTimeout` 会加上服务端实际采用的等待时间（默认 60 秒），`Create` 不会在服务端返回前放弃；该值是整次调用预算的一部分，不是上限。`WithRequestTimeout(0)` 时 `Create` 不设客户端超时，只受 context 约束 |
 
 ```go
 vol, err := volApi.Create(ctx, "my-volume", e2b.WithHeaders(map[string]string{
