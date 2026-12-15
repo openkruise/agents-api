@@ -31,6 +31,7 @@ import (
 	agentsv1alpha1 "github.com/openkruise/agents-api/agents/v1alpha1"
 	sandbox "github.com/openkruise/agents-api/e2b"
 	api "github.com/openkruise/agents-api/e2b/api"
+	"github.com/openkruise/agents-api/runtime"
 )
 
 const (
@@ -56,7 +57,15 @@ func main() {
 	keep := flag.Bool("keep", false, "keep the created volume and sandbox instead of cleaning them up")
 	flag.Parse()
 
-	ctx := context.Background()
+	if err := run(context.Background(), *keep); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// run executes the example and returns the first failed check, so the
+// deferred cleanup runs before main exits with a non-zero status; a failed
+// cleanup is reported as an error as well, so a leaked volume does not exit 0.
+func run(ctx context.Context, keep bool) (err error) {
 	apiKey := envOr("E2B_API_KEY", defaultAPIKey)
 	domain := envOr("E2B_DOMAIN", defaultDomain)
 	// E2B_TEMPLATE is optional: when unset, a template is picked from the
@@ -74,7 +83,7 @@ func main() {
 		fmt.Println("\n--- No E2B_TEMPLATE set, picking a template ---")
 		template = pickTemplate(ctx, sandbox.NewConnectionConfig(configOpts...), "")
 		if template == "" {
-			log.Fatalf("No template available for this API key")
+			return errors.New("no template available for this API key")
 		}
 		fmt.Printf("    Using template %s\n", template)
 	}
@@ -85,16 +94,19 @@ func main() {
 	// then hand back the volume a previous -keep run left behind.
 	volumeName := fmt.Sprintf("go-sdk-subpath-example-%d", time.Now().UnixNano())
 	fmt.Printf("\n--- Creating volume: %s ---\n", volumeName)
-	vol, err := volApi.Create(ctx, volumeName, nil)
+	vol, err := volApi.Create(ctx, volumeName)
 	if err != nil {
-		log.Fatalf("Failed to create volume: %v", err)
+		return fmt.Errorf("failed to create volume: %w", err)
 	}
 	fmt.Printf("Created volume: id=%s, name=%s\n", vol.VolumeID, vol.Name)
-	if !*keep {
+	if !keep {
 		defer func() {
 			fmt.Println("\n--- Cleaning up ---")
-			destroyed, err := volApi.Destroy(ctx, vol.VolumeID)
-			fmt.Printf("Volume %s destroyed: %v (err: %v)\n", vol.VolumeID, destroyed, err)
+			destroyed, destroyErr := volApi.Destroy(ctx, vol.VolumeID)
+			fmt.Printf("Volume %s destroyed: %v (err: %v)\n", vol.VolumeID, destroyed, destroyErr)
+			if destroyErr != nil {
+				err = errors.Join(err, fmt.Errorf("cleanup: destroying volume %s: %w", vol.VolumeID, destroyErr))
+			}
 		}()
 	}
 
@@ -108,7 +120,7 @@ func main() {
 	}
 	rawMounts, err := json.Marshal(csiMounts)
 	if err != nil {
-		log.Fatalf("Failed to encode CSI mount config: %v", err)
+		return fmt.Errorf("encoding the CSI mount config: %w", err)
 	}
 	metadata := map[string]string{agentsv1alpha1.AnnotationCSIVolumeConfig: string(rawMounts)}
 
@@ -123,21 +135,24 @@ func main() {
 		// CSI-enabled template, hence the preference for "-csi-".
 		picked := pickTemplate(ctx, sandbox.NewConnectionConfig(configOpts...), template)
 		if picked == "" {
-			return
+			return errors.New("no alternative template available for the sandbox")
 		}
 		fmt.Printf("    Retrying with template %s\n", picked)
 		sb, err = createSandboxWithSubPaths(ctx, picked, metadata, configOpts)
 		if err != nil {
 			printCreateSandboxError(err)
-			return
+			return err
 		}
 		template = picked
 	}
 	fmt.Printf("Created sandbox: %s (template %s)\n", sb.SandboxID(), template)
-	if !*keep {
+	if !keep {
 		defer func() {
-			killed, err := sb.Kill(ctx)
-			fmt.Printf("Sandbox %s killed: %v (err: %v)\n", sb.SandboxID(), killed, err)
+			killed, killErr := sb.Kill(ctx)
+			fmt.Printf("Sandbox %s killed: %v (err: %v)\n", sb.SandboxID(), killed, killErr)
+			if killErr != nil {
+				err = errors.Join(err, fmt.Errorf("cleanup: killing sandbox %s: %w", sb.SandboxID(), killErr))
+			}
 		}()
 	}
 
@@ -146,25 +161,54 @@ func main() {
 	// in md5(mount path), so the three mounts have three different targets;
 	// which volume they expose is shown by the file checks below.
 	fmt.Println("\n[1] Mount points inside the sandbox")
-	runInSandbox(ctx, sb, fmt.Sprintf("ls -la %s", mountRoot))
+	if code, out, err := runInSandbox(ctx, sb, fmt.Sprintf("ls -la %s", mountRoot)); err != nil || code != 0 {
+		return fmt.Errorf("listing %s: exit=%d err=%v", mountRoot, code, err)
+	} else {
+		for _, name := range []string{"whole", "data", "logs"} {
+			if !strings.Contains(out, name+" -> ") {
+				return fmt.Errorf("%s/%s is not a mounted symlink; ls output:\n%s", mountRoot, name, out)
+			}
+		}
+	}
 
 	// ========== 5. Write through the subPath mounts ==========
 	fmt.Println("\n[2] Writing a file through each subPath mount")
-	runInSandbox(ctx, sb, fmt.Sprintf("echo 'hello from data' > %s/hello.txt && echo 'line from logs' > %s/app.log && echo written", mountData, mountLogs))
+	if code, _, err := runInSandbox(ctx, sb, fmt.Sprintf("echo 'hello from data' > %s/hello.txt && echo 'line from logs' > %s/app.log && echo written", mountData, mountLogs)); err != nil || code != 0 {
+		return fmt.Errorf("writing through the subPath mounts: exit=%d err=%v", code, err)
+	}
 
 	// ========== 6. Read everything back through the whole-volume mount ==========
 	// Both files must show up below the whole-volume mount, inside the "data"
 	// and "logs" directories: the subPath mounts are the same volume. The
 	// mount point is a symlink, so find gets -H to follow it; without that it
-	// would list nothing. The subPath directories did not exist beforehand:
-	// the storage driver creates them on demand.
+	// would list nothing. find runs without a pipe so its exit status is the
+	// one checked (a trailing sort would hide a traversal error). The subPath
+	// directories did not exist beforehand: the storage driver creates them
+	// on demand.
 	fmt.Printf("\n[3] Listing the whole volume through %s (expects data/hello.txt and logs/app.log)\n", mountWhole)
-	runInSandbox(ctx, sb, fmt.Sprintf("find -H %s -type f | sort", mountWhole))
+	if code, out, err := runInSandbox(ctx, sb, fmt.Sprintf("find -H %s -type f", mountWhole)); err != nil || code != 0 {
+		return fmt.Errorf("listing the whole volume: exit=%d err=%v", code, err)
+	} else {
+		for _, rel := range []string{"data/hello.txt", "logs/app.log"} {
+			if !strings.Contains(out, mountWhole+"/"+rel) {
+				return fmt.Errorf("%s is not visible through the whole-volume mount; find output:\n%s", rel, out)
+			}
+		}
+	}
 
-	fmt.Printf("\n[4] Reading data/hello.txt through %s\n", mountWhole)
-	runInSandbox(ctx, sb, fmt.Sprintf("cat %s/data/hello.txt", mountWhole))
+	// Each file is read back through the whole-volume mount and its content
+	// checked, so a listing alone cannot stand in for the data.
+	for _, f := range []struct{ rel, want string }{{"data/hello.txt", "hello from data"}, {"logs/app.log", "line from logs"}} {
+		fmt.Printf("\n[4] Reading %s through %s\n", f.rel, mountWhole)
+		if code, out, err := runInSandbox(ctx, sb, fmt.Sprintf("cat %s/%s", mountWhole, f.rel)); err != nil || code != 0 {
+			return fmt.Errorf("reading %s through the whole-volume mount: exit=%d err=%v", f.rel, code, err)
+		} else if strings.TrimSpace(out) != f.want {
+			return fmt.Errorf("%s reads %q through the whole-volume mount, want %q", f.rel, strings.TrimSpace(out), f.want)
+		}
+	}
 
 	fmt.Println("\n========== Example completed ==========")
+	return nil
 }
 
 // createSandboxWithSubPaths creates a sandbox from template carrying the CSI
@@ -239,15 +283,36 @@ func listTemplates(ctx context.Context, cfg *sandbox.ConnectionConfig) []string 
 	return ids
 }
 
-// runInSandbox runs a command inside the sandbox and prints its output.
-func runInSandbox(ctx context.Context, sb *sandbox.Sandbox, cmd string) {
+// runInSandbox runs a command inside the sandbox, prints its output and
+// returns the exit code with stdout. A command that could not be run at all
+// returns an error; a non-zero exit is reported through the exit code, so the
+// caller decides whether it is the expected outcome.
+func runInSandbox(ctx context.Context, sb *sandbox.Sandbox, cmd string) (int32, string, error) {
 	res, err := sb.Commands.Run(ctx, cmd)
-	if err != nil {
-		fmt.Printf("    Error: %v\n", err)
-		return
+	if err == nil {
+		printCommandOutput(res.ExitCode, res.Stdout, res.Stderr)
+		return res.ExitCode, res.Stdout, nil
 	}
-	fmt.Printf("    Exit: %d, Stdout: %s", res.ExitCode, res.Stdout)
-	if res.Stderr != "" {
-		fmt.Printf("    Stderr: %s", res.Stderr)
+	var exitErr *runtime.CommandExitError
+	if errors.As(err, &exitErr) {
+		printCommandOutput(exitErr.ExitCode, exitErr.Stdout, exitErr.Stderr)
+		return exitErr.ExitCode, exitErr.Stdout, nil
+	}
+	fmt.Printf("    Error: %v\n", err)
+	return -1, "", err
+}
+
+// printCommandOutput prints the exit status and the streams of a command; a
+// stdout without trailing newline gets one, so the next line starts cleanly.
+func printCommandOutput(code int32, stdout, stderr string) {
+	fmt.Printf("    Exit: %d, Stdout: %s", code, stdout)
+	if stdout != "" && !strings.HasSuffix(stdout, "\n") {
+		fmt.Println()
+	}
+	if stderr != "" {
+		fmt.Printf("    Stderr: %s", stderr)
+		if !strings.HasSuffix(stderr, "\n") {
+			fmt.Println()
+		}
 	}
 }

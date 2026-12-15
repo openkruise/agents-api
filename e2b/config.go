@@ -182,6 +182,27 @@ func WithHTTPClient(httpClient *http.Client) ConnectionConfigOption {
 	}
 }
 
+// WithHeaders sets additional headers to send with the requests, on top of
+// the headers already configured (a per-call header wins over a configured
+// one with the same name). It is the Go counterpart of the official "headers"
+// connection option; the Agents storage options of VolumeApi.Create are
+// passed this way, as the raw x-e2b-kruise-volume-* headers.
+func WithHeaders(headers map[string]string) ConnectionConfigOption {
+	return func(c *ConnectionConfig) {
+		if len(headers) == 0 {
+			return
+		}
+		merged := make(map[string]string, len(c.Headers)+len(headers))
+		for k, v := range c.Headers {
+			merged[k] = v
+		}
+		for k, v := range headers {
+			merged[k] = v
+		}
+		c.Headers = merged
+	}
+}
+
 // GetAPIURL returns the base API URL.
 func (c *ConnectionConfig) GetAPIURL() string {
 	if c.APIURL != "" {
@@ -343,7 +364,10 @@ func (c *ConnectionConfig) withOptions(opts ...ConnectionConfigOption) *Connecti
 		HTTPClient:          c.HTTPClient,
 	}
 	for _, opt := range opts {
-		opt(derived)
+		// A nil option is skipped rather than called: it would panic.
+		if opt != nil {
+			opt(derived)
+		}
 	}
 	return derived
 }

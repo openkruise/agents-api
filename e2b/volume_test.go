@@ -8,10 +8,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
-// newVolumeTestServer serves a fake E2B API: the control plane under
-// /volumes and the content plane under /volumecontent.
+// newVolumeTestServer serves a fake E2B control plane under /volumes.
 func newVolumeTestServer(t *testing.T) (*ConnectionConfig, *http.ServeMux) {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -33,9 +33,6 @@ func respondJSON(t *testing.T, w http.ResponseWriter, status int, body string) {
 		t.Errorf("write response: %v", err)
 	}
 }
-
-const volumeStatJSON = `{"name":"hello.txt","type":"file","path":"/hello.txt","size":12,` +
-	`"mode":420,"uid":9090,"gid":9090,"atime":"2026-12-14T01:02:03Z","mtime":"2026-12-14T01:02:04Z","ctime":"2026-12-14T01:02:05Z"}`
 
 func TestVolumeApiLifecycle(t *testing.T) {
 	cfg, mux := newVolumeTestServer(t)
@@ -69,7 +66,7 @@ func TestVolumeApiLifecycle(t *testing.T) {
 	ctx := context.Background()
 	api := NewVolumeApi(cfg)
 
-	vol, err := api.Create(ctx, "my-volume", nil)
+	vol, err := api.Create(ctx, "my-volume")
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -140,8 +137,8 @@ func TestVolumeApiLifecycle(t *testing.T) {
 	}
 }
 
-// Create sends the Agents storage options as the raw x-e2b-kruise-volume-*
-// headers and omits the ones left unset.
+// Create sends the Agents storage options passed through WithHeaders as the
+// raw x-e2b-kruise-volume-* headers and omits the ones left unset.
 func TestVolumeApiCreateHeaders(t *testing.T) {
 	cfg, mux := newVolumeTestServer(t)
 	var got http.Header
@@ -150,7 +147,7 @@ func TestVolumeApiCreateHeaders(t *testing.T) {
 		respondJSON(t, w, http.StatusCreated, `{"volumeID":"vol-1","name":"my-volume"}`)
 	})
 
-	if _, err := NewVolumeApi(cfg).Create(context.Background(), "my-volume", nil); err != nil {
+	if _, err := NewVolumeApi(cfg).Create(context.Background(), "my-volume"); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	for _, name := range []string{"x-e2b-kruise-volume-storage-class", "x-e2b-kruise-volume-access-mode", "x-e2b-kruise-volume-size", "x-e2b-kruise-volume-wait-success-seconds"} {
@@ -159,14 +156,13 @@ func TestVolumeApiCreateHeaders(t *testing.T) {
 		}
 	}
 
-	// The Agents storage options are passed as the raw x-e2b-kruise-volume-*
-	// headers, like the Python SDK.
-	_, err := NewVolumeApi(cfg).Create(context.Background(), "my-volume", map[string]string{
+	// The Agents storage options are the raw x-e2b-kruise-volume-* headers.
+	_, err := NewVolumeApi(cfg).Create(context.Background(), "my-volume", WithHeaders(map[string]string{
 		"x-e2b-kruise-volume-storage-class":        "standard",
 		"x-e2b-kruise-volume-access-mode":          "ReadWriteMany",
 		"x-e2b-kruise-volume-size":                 "10Gi",
 		"x-e2b-kruise-volume-wait-success-seconds": "30",
-	})
+	}))
 	if err != nil {
 		t.Fatalf("Create with headers: %v", err)
 	}
@@ -183,6 +179,45 @@ func TestVolumeApiCreateHeaders(t *testing.T) {
 	}
 }
 
+// The per-call options are applied exactly once by Connect, and the request
+// and the returned Volume share that derived config.
+func TestVolumeApiConnectAppliesOptionsOnce(t *testing.T) {
+	cfg, mux := newVolumeTestServer(t)
+	var gotKey string
+	mux.HandleFunc("/volumes/vol-1", func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("X-API-Key")
+		respondJSON(t, w, http.StatusOK, `{"volumeID":"vol-1","name":"my-volume","token":"tok"}`)
+	})
+	calls := 0
+	opt := func(c *ConnectionConfig) {
+		calls++
+		c.APIKey = "per-call-key"
+	}
+	ctx := context.Background()
+
+	vol, err := NewVolumeApi(cfg).Connect(ctx, "vol-1", opt)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("Connect applied the option %d times, want 1", calls)
+	}
+	if gotKey != "per-call-key" {
+		t.Errorf("request sent X-API-Key %q, want the per-call key", gotKey)
+	}
+	if vol.config.APIKey != "per-call-key" {
+		t.Errorf("returned Volume carries X-API-Key %q, want the per-call key", vol.config.APIKey)
+	}
+
+	calls = 0
+	if _, err := NewVolumeApi(cfg).GetInfo(ctx, "vol-1", opt); err != nil {
+		t.Fatalf("GetInfo: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("GetInfo applied the option %d times, want 1", calls)
+	}
+}
+
 func TestVolumeApiListEmptyBody(t *testing.T) {
 	// A truly empty 200 body is an empty list, not a decode error.
 	cfg, mux := newVolumeTestServer(t)
@@ -195,6 +230,122 @@ func TestVolumeApiListEmptyBody(t *testing.T) {
 	}
 	if volumes == nil || len(volumes) != 0 {
 		t.Errorf("List returned %#v, want empty non-nil slice", volumes)
+	}
+}
+
+// Any empty 2xx body is an empty list, not only a 200.
+func TestVolumeApiListEmptyBodyOther2xx(t *testing.T) {
+	for _, status := range []int{http.StatusAccepted, http.StatusNoContent} {
+		cfg, mux := newVolumeTestServer(t)
+		mux.HandleFunc("/volumes", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+		})
+		volumes, err := NewVolumeApi(cfg).List(context.Background())
+		if err != nil {
+			t.Errorf("List with an empty %d body: %v", status, err)
+			continue
+		}
+		if volumes == nil || len(volumes) != 0 {
+			t.Errorf("List with an empty %d body returned %#v, want empty non-nil slice", status, volumes)
+		}
+	}
+}
+
+// A per-call option changes only the derived config: the request uses it and
+// the base config, including its Headers map, is left untouched.
+func TestVolumePerCallConfigOverride(t *testing.T) {
+	cfg, mux := newVolumeTestServer(t)
+	var gotKey, gotHeader string
+	mux.HandleFunc("/volumes", func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("X-API-Key")
+		gotHeader = r.Header.Get("x-custom")
+		respondJSON(t, w, http.StatusOK, `[]`)
+	})
+	opt := func(c *ConnectionConfig) {
+		c.APIKey = "other-key"
+		// withOptions cloned Headers, so this touches the derived copy only.
+		c.Headers["x-custom"] = "per-call"
+	}
+	if _, err := NewVolumeApi(cfg).List(context.Background(), opt); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if gotKey != "other-key" || gotHeader != "per-call" {
+		t.Errorf("per-call request sent X-API-Key %q x-custom %q, want other-key / per-call", gotKey, gotHeader)
+	}
+	if cfg.APIKey != "test-key" || len(cfg.Headers) != 0 {
+		t.Errorf("per-call option leaked into the base config: key=%q headers=%v", cfg.APIKey, cfg.Headers)
+	}
+
+	// Headers configured on the base config are sent.
+	cfg.Headers = map[string]string{"x-custom": "base"}
+	if _, err := NewVolumeApi(cfg).List(context.Background()); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if gotHeader != "base" {
+		t.Errorf("config header x-custom sent as %q, want base", gotHeader)
+	}
+}
+
+// A custom HTTPClient is used untouched, so its own timeout wins over the
+// connection's RequestTimeout for control-plane requests.
+func TestVolumeCustomHTTPClientTimeout(t *testing.T) {
+	cfg, mux := newVolumeTestServer(t)
+	cfg.HTTPClient = &http.Client{Timeout: 50 * time.Millisecond}
+	mux.HandleFunc("/volumes", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		respondJSON(t, w, http.StatusOK, `[]`)
+	})
+
+	start := time.Now()
+	if _, err := NewVolumeApi(cfg).List(context.Background()); err == nil {
+		t.Errorf("List with a 50ms custom client: want timeout error")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("control-plane request did not honour the custom client timeout: %v", elapsed)
+	}
+}
+
+// Authentication headers are applied last: neither a configured header nor a
+// per-call WithHeaders header can override X-API-Key.
+func TestVolumeCustomHeadersDoNotOverrideAuth(t *testing.T) {
+	cfg, mux := newVolumeTestServer(t)
+	var gotKey string
+	mux.HandleFunc("/volumes", func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("X-API-Key")
+		if r.Method == http.MethodPost {
+			respondJSON(t, w, http.StatusCreated, `{"volumeID":"vol-1","name":"v"}`)
+			return
+		}
+		respondJSON(t, w, http.StatusOK, `[]`)
+	})
+	cfg.Headers = map[string]string{"X-API-Key": "evil-config"}
+	ctx := context.Background()
+
+	if _, err := NewVolumeApi(cfg).List(ctx); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if gotKey != "test-key" {
+		t.Errorf("config header overrode X-API-Key: %q", gotKey)
+	}
+	if _, err := NewVolumeApi(cfg).Create(ctx, "v", WithHeaders(map[string]string{"X-API-Key": "evil-create"})); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if gotKey != "test-key" {
+		t.Errorf("Create header overrode X-API-Key: %q", gotKey)
+	}
+}
+
+// A nil config defaults to NewConnectionConfig() for both the API and a
+// locally built Volume.
+func TestVolumeNilConfigDefaults(t *testing.T) {
+	want := NewConnectionConfig()
+	api := NewVolumeApi(nil)
+	if api.config == nil || api.config.RequestTimeout != want.RequestTimeout || api.config.Headers == nil {
+		t.Errorf("NewVolumeApi(nil) config = %#v, want the defaults %#v", api.config, want)
+	}
+	vol := NewVolume("vol-1", "v", "tok", "", nil)
+	if vol.config == nil || vol.config.RequestTimeout != want.RequestTimeout {
+		t.Errorf("NewVolume(..., nil) config = %#v, want the defaults %#v", vol.config, want)
 	}
 }
 
@@ -231,38 +382,34 @@ func TestVolumeApiErrorMapping(t *testing.T) {
 		mux.HandleFunc("/volumes", func(w http.ResponseWriter, r *http.Request) {
 			respondJSON(t, w, status, body)
 		})
-		_, err := NewVolumeApi(cfg).Create(context.Background(), "v", nil)
+		_, err := NewVolumeApi(cfg).Create(context.Background(), "v")
 		if err == nil || !tc.check(err) {
 			t.Errorf("status %d: error = %v", tc.status, err)
 		}
 	}
 }
 
-// Every content operation returns ErrVolumeContentUnsupported without sending
-// a request: the Agents server does not serve /volumecontent yet.
-func TestVolumeContentUnsupported(t *testing.T) {
-	cfg, mux := newVolumeTestServer(t)
-	mux.HandleFunc("/volumecontent/", func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("content request sent: %s %s", r.Method, r.URL.Path)
-	})
-	vol := NewVolume("vol-1", "v", "tok", "", cfg)
-	ctx := context.Background()
+// WithHeaders adds to the configured headers without touching the caller's
+// or the base config's map, and a per-call header wins over a configured one.
+func TestWithHeaders(t *testing.T) {
+	base := map[string]string{"x-base": "base", "x-shared": "base"}
+	extra := map[string]string{"x-extra": "extra", "x-shared": "extra"}
+	cfg := NewConnectionConfig(WithHeaders(base))
+	derived := cfg.withOptions(WithHeaders(extra))
 
-	checks := map[string]func() error{
-		"GetInfo":         func() error { _, err := vol.GetInfo(ctx, "/f"); return err },
-		"List":            func() error { _, err := vol.List(ctx, "/", 1); return err },
-		"MakeDir":         func() error { _, err := vol.MakeDir(ctx, "/d", nil); return err },
-		"UpdateMetadata":  func() error { _, err := vol.UpdateMetadata(ctx, "/f", VolumeMetadataOpts{}); return err },
-		"Remove":          func() error { return vol.Remove(ctx, "/f") },
-		"ReadFile":        func() error { _, err := vol.ReadFile(ctx, "/f"); return err },
-		"ReadFileStream":  func() error { _, err := vol.ReadFileStream(ctx, "/f", nil); return err },
-		"WriteFile":       func() error { _, err := vol.WriteFile(ctx, "/f", nil, nil); return err },
-		"WriteFileStream": func() error { _, err := vol.WriteFileStream(ctx, "/f", nil, nil); return err },
-		"Exists":          func() error { _, err := vol.Exists(ctx, "/f"); return err },
+	want := map[string]string{"x-base": "base", "x-extra": "extra", "x-shared": "extra"}
+	if len(derived.Headers) != len(want) {
+		t.Errorf("derived headers = %v, want %v", derived.Headers, want)
 	}
-	for name, check := range checks {
-		if err := check(); !errors.Is(err, ErrVolumeContentUnsupported) {
-			t.Errorf("%s error = %v, want ErrVolumeContentUnsupported", name, err)
+	for k, v := range want {
+		if derived.Headers[k] != v {
+			t.Errorf("derived header %s = %q, want %q", k, derived.Headers[k], v)
 		}
+	}
+	if cfg.Headers["x-shared"] != "base" || len(cfg.Headers) != 2 {
+		t.Errorf("WithHeaders changed the base config headers: %v", cfg.Headers)
+	}
+	if len(extra) != 2 || base["x-extra"] != "" {
+		t.Errorf("WithHeaders changed the caller's maps: base=%v extra=%v", base, extra)
 	}
 }

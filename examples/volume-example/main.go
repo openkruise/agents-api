@@ -1,13 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -15,6 +13,7 @@ import (
 	"time"
 
 	api "github.com/openkruise/agents-api/e2b/api"
+	"github.com/openkruise/agents-api/runtime"
 
 	sandbox "github.com/openkruise/agents-api/e2b"
 )
@@ -54,10 +53,11 @@ func main() {
 	}
 }
 
-// run executes the example and returns the first fatal error, so the deferred
-// cleanup in this function runs before main exits; log.Fatal inside would skip
-// it and leak the volumes.
-func run(ctx context.Context, keep bool) error {
+// run executes the example and returns the first failed check, so the deferred
+// cleanup in this function runs before main exits with a non-zero status;
+// log.Fatal inside would skip it and leak the volumes. A failed cleanup is
+// reported as an error as well, so a leaked volume does not exit 0 either.
+func run(ctx context.Context, keep bool) (err error) {
 	apiKey := envOr("E2B_API_KEY", defaultAPIKey)
 	domain := envOr("E2B_DOMAIN", defaultDomain)
 	// E2B_TEMPLATE is optional: when unset, a template is picked from the
@@ -87,37 +87,28 @@ func run(ctx context.Context, keep bool) error {
 	volApi := sandbox.NewVolumeApi(sandbox.NewConnectionConfig(configOpts...))
 
 	fmt.Println("\n--- Listing existing volumes ---")
-	listVolumes(ctx, volApi)
+	if err := listVolumes(ctx, volApi); err != nil {
+		return err
+	}
 
 	// Error mapping on the control plane: a wrong API key is an
 	// *AuthenticationError (HTTP 401), a missing volume a *VolumeNotFoundError.
 	fmt.Println("\n--- Control plane error mapping ---")
-	demonstrateControlPlaneErrors(ctx, volApi, configOpts)
+	if err := demonstrateControlPlaneErrors(ctx, volApi, configOpts); err != nil {
+		return err
+	}
 
 	fmt.Printf("\n--- Creating volume: %s ---\n", volumeName)
-	vol, err := volApi.Create(ctx, volumeName, nil)
+	vol, err := volApi.Create(ctx, volumeName)
 	if err != nil {
 		return fmt.Errorf("failed to create volume: %w", err)
 	}
 	fmt.Printf("Created volume: id=%s, name=%s, domain=%q\n", vol.VolumeID, vol.Name, vol.Domain)
 
-	// VolumeApi.GetInfo returns the VolumeAndToken (id + name + token + domain)
-	// that VolumeApi.Connect resolves through the same GET /volumes/{id} call.
-	if info, err := volApi.GetInfo(ctx, vol.VolumeID); err != nil {
-		fmt.Printf("Error getting volume info: %v\n", err)
-	} else {
-		// The token is a credential: print only whether it is present.
-		fmt.Printf("GetInfo: id=%s, name=%s, token-present=%t, domain=%q\n", info.VolumeID, info.Name, info.Token != "", info.Domain)
-	}
-
-	// A Volume can be rebuilt locally from persisted id/name/token/domain
-	// without a control plane call. Its content methods are unsupported on
-	// this server (ErrVolumeContentUnsupported), so only the handle is shown.
-	local := sandbox.NewVolume(vol.VolumeID, vol.Name, vol.Token, vol.Domain, sandbox.NewConnectionConfig(configOpts...))
-	fmt.Printf("Locally built volume: id=%s, name=%s\n", local.VolumeID, local.Name)
-
-	// Register the cleanup before anything else can fail, so the first
-	// volume is destroyed even when the second Create fails.
+	// Register the cleanup right after the Create succeeded, before any
+	// check on the volume can fail, so the volume is destroyed even when
+	// the GetInfo below times out or disagrees. volB joins the same cleanup
+	// once created.
 	var volB *sandbox.Volume
 	if !keep {
 		defer func() {
@@ -126,31 +117,43 @@ func run(ctx context.Context, keep bool) error {
 				if v == nil {
 					continue
 				}
-				destroyed, err := volApi.Destroy(ctx, v.VolumeID)
-				fmt.Printf("Volume %s destroyed: %v (err: %v)\n", v.VolumeID, destroyed, err)
+				destroyed, destroyErr := volApi.Destroy(ctx, v.VolumeID)
+				fmt.Printf("Volume %s destroyed: %v (err: %v)\n", v.VolumeID, destroyed, destroyErr)
+				if destroyErr != nil {
+					// Still try the next volume, but fail the run.
+					err = errors.Join(err, fmt.Errorf("cleanup: destroying volume %s: %w", v.VolumeID, destroyErr))
+				}
 			}
 		}()
 	}
 
+	// VolumeApi.GetInfo returns the VolumeAndToken (id + name + token + domain)
+	// that VolumeApi.Connect resolves through the same GET /volumes/{id} call.
+	if info, err := volApi.GetInfo(ctx, vol.VolumeID); err != nil {
+		return fmt.Errorf("GetInfo after Create: %w", err)
+	} else {
+		if info.VolumeID != vol.VolumeID || info.Name != vol.Name {
+			return fmt.Errorf("GetInfo returned id=%s name=%s, want id=%s name=%s", info.VolumeID, info.Name, vol.VolumeID, vol.Name)
+		}
+		// The token is a credential: print only whether it is present.
+		fmt.Printf("GetInfo: id=%s, name=%s, token-present=%t, domain=%q\n", info.VolumeID, info.Name, info.Token != "", info.Domain)
+	}
+
+	// A Volume can be rebuilt locally from persisted id/name/token/domain
+	// without a control plane call; only the handle is shown.
+	local := sandbox.NewVolume(vol.VolumeID, vol.Name, vol.Token, vol.Domain, sandbox.NewConnectionConfig(configOpts...))
+	fmt.Printf("Locally built volume: id=%s, name=%s\n", local.VolumeID, local.Name)
+
 	// A second volume, mounted next to the first one, shows that each mount
 	// is isolated to its own volume.
 	fmt.Printf("\n--- Creating second volume: %s-b ---\n", volumeName)
-	volB, err = volApi.Create(ctx, volumeName+"-b", nil)
+	volB, err = volApi.Create(ctx, volumeName+"-b")
 	if err != nil {
 		return fmt.Errorf("failed to create second volume: %w", err)
 	}
 	fmt.Printf("Created volume: id=%s, name=%s\n", volB.VolumeID, volB.Name)
 
-	// ========== 3. Volume content operations (no sandbox needed) ==========
-	fmt.Println("\n--- Volume Content Operations ---")
-	contentOK := demonstrateContentOperations(ctx, vol)
-	if !contentOK {
-		// The control plane and the mount below still work without it.
-		fmt.Println("\nWarning: the volume content API is not available on this platform;")
-		fmt.Println("skipping the content checks inside the sandbox. Control plane and mount continue.")
-	}
-
-	// ========== 4. Mount the volume into a sandbox ==========
+	// ========== 3. Mount the volume into a sandbox ==========
 	fmt.Println("\n--- Mounting the volume into a sandbox ---")
 	sb, err := createSandboxWithVolume(ctx, template, vol, volB, configOpts)
 	if err != nil {
@@ -173,254 +176,117 @@ func run(ctx context.Context, keep bool) error {
 	fmt.Printf("Created sandbox: %s (template %s, volumes mounted at %s and %s)\n", sb.SandboxID(), template, mountPath, mountPathB)
 	if !keep {
 		defer func() {
-			killed, err := sb.Kill(ctx)
-			fmt.Printf("Sandbox %s killed: %v (err: %v)\n", sb.SandboxID(), killed, err)
+			killed, killErr := sb.Kill(ctx)
+			fmt.Printf("Sandbox %s killed: %v (err: %v)\n", sb.SandboxID(), killed, killErr)
+			if killErr != nil {
+				err = errors.Join(err, fmt.Errorf("cleanup: killing sandbox %s: %w", sb.SandboxID(), killErr))
+			}
 		}()
 	}
 
-	// The mounts themselves are visible even when the volume content API is
-	// absent. Each mount point is a symlink into the CSI mount root whose
-	// target ends in md5(mount path): it is stable per path across runs and
-	// says nothing about which volume is mounted, so the isolation check
-	// below is what tells the mounts apart.
+	// Each mount point is a symlink into the CSI mount root whose target ends
+	// in md5(mount path): it is stable per path across runs and says nothing
+	// about which volume is mounted, so the isolation check below is what
+	// tells the mounts apart. The files are written from inside the sandbox: the
+	// Agents server does not serve the volume content API (/volumecontent), so
+	// the SDK offers no content methods.
 	fmt.Println("\n[0] Checking the mounts inside the sandbox")
-	runInSandbox(ctx, sb, fmt.Sprintf("ls -la /mnt/ ; ls -la %s/ %s-b/", mountPath, mountPath))
+	if code, _, err := runInSandbox(ctx, sb, fmt.Sprintf("ls -la /mnt/ ; ls -la %s/ %s/", mountPath, mountPathB)); err != nil || code != 0 {
+		return fmt.Errorf("listing the mount points: exit=%d err=%v", code, err)
+	}
 
-	// Each mount must be its own volume: a file written through mount A must
-	// not be visible through mount B (the cat is expected to fail).
-	fmt.Println("\n[0b] Checking that the two volumes are isolated (cat is expected to fail)")
-	runInSandbox(ctx, sb, fmt.Sprintf("echo marker > %s/marker.txt && ls -la %s/", mountPath, mountPath))
-	runInSandbox(ctx, sb, fmt.Sprintf("cat %s-b/marker.txt", mountPath))
-
-	// The content checks need the volume content API, which the Agents server
-	// does not serve yet; the mounts alone are checked without it.
-	if contentOK {
-		// The file written through the volume API must be visible inside the sandbox.
-		fmt.Println("\n[1] Reading the volume file from inside the sandbox")
-		runInSandbox(ctx, sb, fmt.Sprintf("cat %s/data/hello.txt", mountPath))
-
-		// And a file written inside the sandbox must be readable through the volume API.
-		fmt.Println("\n[2] Writing a file inside the sandbox and reading it through the volume API")
-		runInSandbox(ctx, sb, fmt.Sprintf("echo from-sandbox > %s/from-sandbox.txt", mountPath))
-		if data, err := vol.ReadFile(ctx, "from-sandbox.txt"); err != nil {
-			fmt.Printf("    Error reading through the volume API: %v\n", err)
-		} else {
-			fmt.Printf("    Read through the volume API: %q\n", strings.TrimSpace(string(data)))
+	// Each mount must be its own volume. A failed cat proves nothing (the
+	// mount could be broken), so each mount first has to write and read back
+	// its own marker; then a successful directory listing of each mount must
+	// not contain the other mount's marker.
+	fmt.Println("\n[0b] Checking that the two volumes are isolated")
+	for _, m := range []struct{ path, marker string }{{mountPath, "marker.txt"}, {mountPathB, "marker-b.txt"}} {
+		if code, _, err := runInSandbox(ctx, sb, fmt.Sprintf("echo isolated > %s/%s", m.path, m.marker)); err != nil || code != 0 {
+			return fmt.Errorf("writing %s/%s: exit=%d err=%v", m.path, m.marker, code, err)
+		}
+		if code, out, err := runInSandbox(ctx, sb, fmt.Sprintf("cat %s/%s", m.path, m.marker)); err != nil || code != 0 {
+			return fmt.Errorf("reading back %s/%s: exit=%d err=%v", m.path, m.marker, code, err)
+		} else if strings.TrimSpace(out) != "isolated" {
+			return fmt.Errorf("%s/%s reads back %q, want %q", m.path, m.marker, strings.TrimSpace(out), "isolated")
+		}
+	}
+	for _, m := range []struct{ path, foreign string }{{mountPath, "marker-b.txt"}, {mountPathB, "marker.txt"}} {
+		fmt.Printf("    Listing %s (must not contain %s)\n", m.path, m.foreign)
+		if code, out, err := runInSandbox(ctx, sb, fmt.Sprintf("ls -A %s/", m.path)); err != nil || code != 0 {
+			return fmt.Errorf("listing %s: exit=%d err=%v", m.path, code, err)
+		} else if strings.Contains(out, m.foreign) {
+			return fmt.Errorf("volumes are not isolated: %s is listed under %s (%q)", m.foreign, m.path, strings.TrimSpace(out))
 		}
 	}
 
-	// ========== 5. Reconnect by ID ==========
+	// ========== 4. Reconnect by ID ==========
 	fmt.Println("\n--- Reconnecting to the volume by ID ---")
-	// Connect resolves the volume on the control plane (GET /volumes/{id});
-	// the content check needs the content API.
+	// Connect resolves the volume on the control plane (GET /volumes/{id}).
 	reconnected, err := volApi.Connect(ctx, vol.VolumeID)
 	if err != nil {
-		fmt.Printf("Error reconnecting: %v\n", err)
-	} else if !contentOK {
-		fmt.Printf("Reconnected: id=%s, name=%s (content API unavailable, skipping the file check)\n", reconnected.VolumeID, reconnected.Name)
-	} else {
-		info, err := reconnected.GetInfo(ctx, "data/hello.txt")
-		if err != nil {
-			fmt.Printf("Error after reconnect: %v\n", err)
-		} else {
-			fmt.Printf("Reconnected: id=%s, name=%s, data/hello.txt size=%d\n", reconnected.VolumeID, reconnected.Name, info.Size)
-		}
+		return fmt.Errorf("reconnecting to %s: %w", vol.VolumeID, err)
 	}
+	if reconnected.VolumeID != vol.VolumeID || reconnected.Name != vol.Name {
+		return fmt.Errorf("reconnected to id=%s name=%s, want id=%s name=%s", reconnected.VolumeID, reconnected.Name, vol.VolumeID, vol.Name)
+	}
+	fmt.Printf("Reconnected: id=%s, name=%s\n", reconnected.VolumeID, reconnected.Name)
 
 	fmt.Println("\n========== Example completed ==========")
 	return nil
 }
 
 // listVolumes prints all volumes of the team.
-func listVolumes(ctx context.Context, volApi *sandbox.VolumeApi) {
+func listVolumes(ctx context.Context, volApi *sandbox.VolumeApi) error {
 	volumes, err := volApi.List(ctx)
 	if err != nil {
-		fmt.Printf("Error listing volumes: %v\n", err)
-		return
+		return fmt.Errorf("listing volumes: %w", err)
 	}
 	fmt.Printf("Total volumes: %d\n", len(volumes))
 	for _, v := range volumes {
 		fmt.Printf("  - ID: %s, Name: %s\n", v.VolumeID, v.Name)
 	}
+	return nil
 }
 
-// demonstrateControlPlaneErrors shows the typed errors of the control plane.
-func demonstrateControlPlaneErrors(ctx context.Context, volApi *sandbox.VolumeApi, configOpts []sandbox.ConnectionConfigOption) {
+// demonstrateControlPlaneErrors exercises the typed errors of the control
+// plane and fails when the server's answer does not map to the expected type.
+func demonstrateControlPlaneErrors(ctx context.Context, volApi *sandbox.VolumeApi, configOpts []sandbox.ConnectionConfigOption) error {
 	// 1. 401 -> *AuthenticationError.
 	badKeyOpts := append([]sandbox.ConnectionConfigOption{}, configOpts...)
 	badKeyOpts = append(badKeyOpts, sandbox.WithAPIKey("invalid-api-key"))
 	if _, err := sandbox.NewVolumeApi(sandbox.NewConnectionConfig(badKeyOpts...)).List(ctx); err != nil {
 		var authErr *sandbox.AuthenticationError
-		if errors.As(err, &authErr) {
-			fmt.Printf("    401 -> AuthenticationError: %s\n", authErr.Message)
-		} else {
-			fmt.Printf("    401 not mapped to AuthenticationError, got: %T %v\n", err, err)
+		if !errors.As(err, &authErr) {
+			return fmt.Errorf("an invalid API key: got %T %v, want *AuthenticationError", err, err)
 		}
+		fmt.Printf("    401 -> AuthenticationError: %s\n", authErr.Message)
 	} else {
-		fmt.Println("    Warning: an invalid API key was accepted")
+		return errors.New("an invalid API key was accepted by the server")
 	}
 
 	// 2. 404 -> *VolumeNotFoundError, also matched by AsVolumeError.
 	if _, err := volApi.GetInfo(ctx, "vol_does_not_exist"); err != nil {
 		var notFound *sandbox.VolumeNotFoundError
-		if errors.As(err, &notFound) {
-			fmt.Printf("    404 -> VolumeNotFoundError: %s\n", notFound.Message)
-		} else {
-			fmt.Printf("    404 not mapped to VolumeNotFoundError, got: %T %v\n", err, err)
+		if !errors.As(err, &notFound) {
+			return fmt.Errorf("GetInfo of a missing volume: got %T %v, want *VolumeNotFoundError", err, err)
 		}
-		if volErr, ok := sandbox.AsVolumeError(err); ok {
-			fmt.Printf("    AsVolumeError: status=%d message=%q\n", volErr.StatusCode, volErr.Message)
+		fmt.Printf("    404 -> VolumeNotFoundError: %s\n", notFound.Message)
+		volErr, ok := sandbox.AsVolumeError(err)
+		if !ok {
+			return fmt.Errorf("AsVolumeError does not match %T", err)
 		}
+		fmt.Printf("    AsVolumeError: status=%d message=%q\n", volErr.StatusCode, volErr.Message)
 	}
 	// Destroy of a missing volume returns false instead of an error.
-	if destroyed, err := volApi.Destroy(ctx, "vol_does_not_exist"); err != nil {
-		fmt.Printf("    Destroy of a missing volume errored: %v\n", err)
-	} else {
-		fmt.Printf("    Destroy of a missing volume returned: %v\n", destroyed)
-	}
-}
-
-// demonstrateContentOperations exercises the Volume content API surface. It
-// reports whether the volume API accepted the writes, so the caller can tell
-// an unavailable content API from a failing one. The Agents server does not
-// serve the content API yet, so every call currently returns
-// sandbox.ErrVolumeContentUnsupported and the function reports false.
-func demonstrateContentOperations(ctx context.Context, vol *sandbox.Volume) bool {
-	// 1. Create a directory without options (parents must exist).
-	fmt.Println("\n[1] Creating directory: plain")
-	if _, err := vol.MakeDir(ctx, "plain", nil); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	}
-	// Force creates missing parents.
-	fmt.Println("    Creating directory with Force: data/nested")
-	if _, err := vol.MakeDir(ctx, "data/nested", &sandbox.VolumeWriteOpts{Force: boolPtr(true)}); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-		return false
-	}
-
-	// 2. Write a file, then overwrite it with Force and explicit uid/gid/mode.
-	fmt.Println("\n[2] Writing file: data/hello.txt")
-	if _, err := vol.WriteFile(ctx, "data/hello.txt", []byte("Hello from the volume API!\n"), nil); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-		return false
-	}
-
-	// 3. Write a file without overwriting: a second write without Force is
-	// rejected by the server, Force overwrites.
-	fmt.Println("\n[3] Writing again without Force (expected to be rejected when the file exists)")
-	if _, err := vol.WriteFile(ctx, "data/hello.txt", []byte("overwritten\n"), nil); err != nil {
-		fmt.Printf("    Rejected as expected: %v\n", err)
-	} else {
-		fmt.Println("    Overwritten (server allows overwrite without Force)")
-	}
-	fmt.Println("    Overwriting with Force, uid=1000, gid=1000, mode=0640")
-	if stat, err := vol.WriteFile(ctx, "data/hello.txt", []byte("overwritten with Force\n"), &sandbox.VolumeWriteOpts{
-		VolumeMetadataOpts: sandbox.VolumeMetadataOpts{UID: uint32Ptr(1000), GID: uint32Ptr(1000), Mode: uint32Ptr(0640)},
-		Force:              boolPtr(true),
-	}); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	} else {
-		fmt.Printf("    Written: uid=%d gid=%d mode=%o\n", stat.UID, stat.GID, stat.Mode)
-	}
-
-	// 4. Stream a file into the volume, with Force to overwrite.
-	fmt.Println("\n[4] Streaming file: data/stream.txt")
-	stream := io.MultiReader(strings.NewReader("chunk-1 "), bytes.NewReader([]byte("chunk-2")))
-	if _, err := vol.WriteFileStream(ctx, "data/stream.txt", stream, &sandbox.VolumeWriteOpts{Force: boolPtr(true)}); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	}
-
-	// 5. Get info / exists.
-	fmt.Println("\n[5] Getting info and checking existence")
-	if info, err := vol.GetInfo(ctx, "data/hello.txt"); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	} else {
-		fmt.Printf("    Name: %s, Type: %s, Size: %d, Mode: %o, UID: %d, GID: %d, Mtime: %s, Target: %q\n",
-			info.Name, info.Type, info.Size, info.Mode, info.UID, info.GID, info.Mtime, info.Target)
-	}
-	if exists, err := vol.Exists(ctx, "data/missing.txt"); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	} else {
-		fmt.Printf("    data/missing.txt exists: %v\n", exists)
-	}
-
-	// 6. List a directory recursively.
-	fmt.Println("\n[6] Listing data/ (depth 2)")
-	entries, err := vol.List(ctx, "data", 2)
+	destroyed, err := volApi.Destroy(ctx, "vol_does_not_exist")
 	if err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	} else {
-		for _, e := range entries {
-			fmt.Printf("    - %s %s (size: %d)\n", e.Type, e.Path, e.Size)
-		}
+		return fmt.Errorf("Destroy of a missing volume: %w", err)
 	}
-
-	// 7. Read the file buffered and streamed.
-	fmt.Println("\n[7] Reading data/hello.txt")
-	if data, err := vol.ReadFile(ctx, "data/hello.txt"); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	} else {
-		fmt.Printf("    ReadFile: %q\n", strings.TrimSpace(string(data)))
+	if destroyed {
+		return errors.New("Destroy of a missing volume returned true, want false")
 	}
-	idle := 30 * time.Second
-	if rc, err := vol.ReadFileStream(ctx, "data/stream.txt", &sandbox.VolumeReadOpts{StreamIdleTimeout: &idle}); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	} else {
-		data, readErr := io.ReadAll(rc)
-		rc.Close()
-		if readErr != nil {
-			fmt.Printf("    Read error: %v\n", readErr)
-		} else {
-			fmt.Printf("    ReadFileStream: %q\n", strings.TrimSpace(string(data)))
-		}
-	}
-	// Without options the idle timeout defaults to the 1-hour file timeout.
-	if rc, err := vol.ReadFileStream(ctx, "data/stream.txt", nil); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	} else {
-		data, readErr := io.ReadAll(rc)
-		rc.Close()
-		if readErr != nil {
-			fmt.Printf("    Read error: %v\n", readErr)
-		} else {
-			fmt.Printf("    ReadFileStream (no opts): %q\n", strings.TrimSpace(string(data)))
-		}
-	}
-
-	// 8. Update metadata: mode first, then uid/gid (chown may be rejected by
-	// the platform; mode is checked independently).
-	fmt.Println("\n[8] Updating metadata of data/hello.txt")
-	if _, err := vol.UpdateMetadata(ctx, "data/hello.txt", sandbox.VolumeMetadataOpts{Mode: uint32Ptr(0600)}); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	} else if info, err := vol.GetInfo(ctx, "data/hello.txt"); err == nil {
-		fmt.Printf("    Mode after update: %o\n", info.Mode)
-	}
-	if stat, err := vol.UpdateMetadata(ctx, "data/hello.txt", sandbox.VolumeMetadataOpts{UID: uint32Ptr(1000), GID: uint32Ptr(1000)}); err != nil {
-		fmt.Printf("    Error updating uid/gid: %v\n", err)
-	} else {
-		fmt.Printf("    uid/gid after update: %d/%d\n", stat.UID, stat.GID)
-	}
-
-	// 9. Typed errors: a missing path is a *VolumePathNotFoundError.
-	fmt.Println("\n[9] Getting info of a missing path (expected *VolumePathNotFoundError)")
-	if _, err := vol.GetInfo(ctx, "data/missing.txt"); err != nil {
-		var pathErr *sandbox.VolumePathNotFoundError
-		if errors.As(err, &pathErr) {
-			fmt.Printf("    Got VolumePathNotFoundError: %s\n", pathErr.Message)
-		} else {
-			fmt.Printf("    Got other error: %v\n", err)
-		}
-	}
-
-	// 10. Remove files and an empty directory.
-	fmt.Println("\n[10] Removing data/stream.txt and plain")
-	if err := vol.Remove(ctx, "data/stream.txt"); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	}
-	if err := vol.Remove(ctx, "plain"); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	}
-	return true
+	fmt.Printf("    Destroy of a missing volume returned: %v\n", destroyed)
+	return nil
 }
 
 // createSandboxWithVolume creates a sandbox from template with the two
@@ -498,15 +364,36 @@ func listTemplates(ctx context.Context, cfg *sandbox.ConnectionConfig) []string 
 	return ids
 }
 
-// runInSandbox runs a command inside the sandbox and prints its output.
-func runInSandbox(ctx context.Context, sb *sandbox.Sandbox, cmd string) {
+// runInSandbox runs a command inside the sandbox, prints its output and
+// returns the exit code with stdout. A command that could not be run at all
+// returns an error; a non-zero exit is reported through the exit code, so the
+// caller decides whether it is the expected outcome.
+func runInSandbox(ctx context.Context, sb *sandbox.Sandbox, cmd string) (int32, string, error) {
 	res, err := sb.Commands.Run(ctx, cmd)
-	if err != nil {
-		fmt.Printf("    Error: %v\n", err)
-		return
+	if err == nil {
+		printCommandOutput(res.ExitCode, res.Stdout, res.Stderr)
+		return res.ExitCode, res.Stdout, nil
 	}
-	fmt.Printf("    Exit: %d, Stdout: %s", res.ExitCode, res.Stdout)
+	var exitErr *runtime.CommandExitError
+	if errors.As(err, &exitErr) {
+		printCommandOutput(exitErr.ExitCode, exitErr.Stdout, exitErr.Stderr)
+		return exitErr.ExitCode, exitErr.Stdout, nil
+	}
+	fmt.Printf("    Error: %v\n", err)
+	return -1, "", err
 }
 
-func boolPtr(b bool) *bool       { return &b }
-func uint32Ptr(v uint32) *uint32 { return &v }
+// printCommandOutput prints the exit status and the streams of a command; a
+// stdout without trailing newline gets one, so the next line starts cleanly.
+func printCommandOutput(code int32, stdout, stderr string) {
+	fmt.Printf("    Exit: %d, Stdout: %s", code, stdout)
+	if stdout != "" && !strings.HasSuffix(stdout, "\n") {
+		fmt.Println()
+	}
+	if stderr != "" {
+		fmt.Printf("    Stderr: %s", stderr)
+		if !strings.HasSuffix(stderr, "\n") {
+			fmt.Println()
+		}
+	}
+}

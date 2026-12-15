@@ -42,16 +42,9 @@ type VolumeNotFoundError struct {
 	VolumeError
 }
 
-// VolumePathNotFoundError is returned when a file or directory does not exist
-// inside a volume (HTTP 404 on a volume content route).
-type VolumePathNotFoundError struct {
-	VolumeError
-}
-
 // AsVolumeError reports whether err is any of the volume error types, i.e.
-// VolumeError, VolumeNotFoundError or VolumePathNotFoundError — the official
-// VolumeError class hierarchy, which Go's errors.As cannot walk across
-// embedding.
+// VolumeError or VolumeNotFoundError — the official VolumeError class
+// hierarchy, which Go's errors.As cannot walk across embedding.
 func AsVolumeError(err error) (*VolumeError, bool) {
 	var volumeErr *VolumeError
 	if errors.As(err, &volumeErr) {
@@ -60,10 +53,6 @@ func AsVolumeError(err error) (*VolumeError, bool) {
 	var notFound *VolumeNotFoundError
 	if errors.As(err, &notFound) {
 		return &notFound.VolumeError, true
-	}
-	var pathNotFound *VolumePathNotFoundError
-	if errors.As(err, &pathNotFound) {
-		return &pathNotFound.VolumeError, true
 	}
 	return nil, false
 }

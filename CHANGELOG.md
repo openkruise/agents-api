@@ -59,24 +59,25 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
     `Connect` returns a `*Volume` and `GetInfo` the raw `*VolumeAndToken`;
     both resolve the volume through `GET /volumes/{volumeID}`, like
     `Destroy`, by its `volumeID` (not by name).
-  - `Volume` content operations: `GetInfo`, `Exists`, `List`, `MakeDir`,
-    `UpdateMetadata`, `Remove`, `ReadFile`, `ReadFileStream`, `WriteFile`,
-    `WriteFileStream`. The Agents server does not serve the volume content
-    API (`/volumecontent`) yet, so the methods keep the official surface and
-    return `ErrVolumeContentUnsupported` without sending a request.
+  - `Volume`: the handle to a volume (`VolumeID`, `Name`, `Token`,
+    `Domain`), obtained from `VolumeApi.Create`/`Connect` or built locally
+    with `NewVolume`. The volume content operations of the official SDK
+    (reading, writing and listing files) are not part of this release: the
+    Agents server does not serve the volume content API (`/volumecontent`)
+    yet, so they will be added together with those routes.
     `VolumeApi.List` returns `[]VolumeInfo` and yields an empty slice when
-    the response body is `null` or empty.
-  - Errors: `VolumeError` (with `StatusCode` and `Message`),
-    `VolumeNotFoundError`, `VolumePathNotFoundError`; 401/429/503 map to the
-    new `AuthenticationError`/`RateLimitError`/`ServiceBusyError`, which this
+    the response body is `null` or empty (any 2xx status).
+  - Errors: `VolumeError` (with `StatusCode` and `Message`) and
+    `VolumeNotFoundError`; 401/429/503 map to the new
+    `AuthenticationError`/`RateLimitError`/`ServiceBusyError`, which this
     change introduces for the volume surface (the sandbox paths keep their
     existing `fmt.Errorf` errors).
   - Storage options for `Create` are passed as the raw Agents
-    `x-e2b-kruise-volume-*` headers through its `headers map[string]string`
-    parameter, like the Python SDK (`x-e2b-kruise-volume-size`,
-    `-storage-class`, `-access-mode`, `-wait-success-seconds`); a header
-    left out is omitted, `nil` sends none. The server fills an omitted size
-    or access mode only from the StorageClass annotations
+    `x-e2b-kruise-volume-*` headers through the new `WithHeaders`
+    connection option (the Go counterpart of the official `headers`
+    connection option: `x-e2b-kruise-volume-size`, `-storage-class`,
+    `-access-mode`, `-wait-success-seconds`); a header left out is omitted. The server fills an omitted size or access
+    mode only from the StorageClass annotations
     `e2b.agents.kruise.io/default-volume-size` and
     `e2b.agents.kruise.io/default-volume-access-mode`, and the access mode is
     required: a `Create` without either the header or the annotation fails
