@@ -271,7 +271,7 @@ fmt.Printf("总计: %d 个 sandbox\n", len(allSandboxes))
 
 Volume 是可挂载到 sandbox 中的持久化文件系统。接口与 E2B 官方 SDK `Volume` 的控制面一致：`VolumeApi` 在控制面（`/volumes`）管理 volume 生命周期，`Volume` 实例是 volume 的句柄（ID、name、token）。官方 SDK 的 volume 内容操作不属于本包：Agents 服务端尚未提供 volume 内容 API（`/volumecontent`），请通过挂载了该 volume 的 sandbox 读写 volume 文件。
 
-完整示例：[examples/volume-example](../examples/volume-example)（创建 → 挂载到 sandbox 并验证 → 重新连接 → 销毁；加 `-keep` 可保留 volume 和 sandbox）。同一个 volume 以不同 subPath 挂载多次：[examples/volume-subpath-example](../examples/volume-subpath-example)。
+完整示例：[examples/volume-example](../examples/volume-example)（创建 → 挂载到 sandbox 并验证 → 重新连接 → 销毁；加 `-keep` 可保留 volume 和 sandbox；`-storage-class`、`-access-mode`、`-size`、`-wait-success-seconds` 用于设置 `Create` 的存储请求头，不传则使用集群默认 StorageClass）。同一个 volume 以不同 subPath 挂载多次：[examples/volume-subpath-example](../examples/volume-subpath-example)。
 
 ```go
 volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(

@@ -277,7 +277,7 @@ fmt.Printf("Total: %d sandboxes\n", len(allSandboxes))
 
 Volumes are persistent filesystems that can be mounted into sandboxes. The API follows the control plane of the official E2B SDK's `Volume`: `VolumeApi` manages the volume lifecycle on the control plane (`/volumes`), and a `Volume` instance is the handle to a volume (ID, name, token). The volume content operations of the official SDK are not part of this package: the Agents server does not serve the volume content API (`/volumecontent`), so read and write volume files through a sandbox the volume is mounted in.
 
-Full example: [examples/volume-example](../examples/volume-example) (create → mount into a sandbox and verify → reconnect → destroy; `-keep` leaves the volume and sandbox running). Mounting one volume several times with different subPaths: [examples/volume-subpath-example](../examples/volume-subpath-example).
+Full example: [examples/volume-example](../examples/volume-example) (create → mount into a sandbox and verify → reconnect → destroy; `-keep` leaves the volume and sandbox running; `-storage-class`, `-access-mode`, `-size` and `-wait-success-seconds` set the storage headers of `Create`, otherwise the cluster's default StorageClass is used). Mounting one volume several times with different subPaths: [examples/volume-subpath-example](../examples/volume-subpath-example).
 
 ```go
 volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(

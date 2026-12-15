@@ -88,7 +88,10 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
     through different subPaths). Both pick a CSI-enabled template from
     `GET /templates` when `E2B_TEMPLATE` is unset, since volume mounts
     need one and the official default template name may not exist on a
-    given Agents cluster.
+    given Agents cluster. Both take the storage options as optional flags
+    (`-storage-class`, `-access-mode`, `-size`, `-wait-success-seconds`);
+    without them the volume is created from the cluster's default
+    StorageClass.
 - Java: the first behavior test suite for the command paths
   (`CommandsTest`, runtime/java and its embedded copy in e2b/java). An
   in-process mock envd speaking the same Connect Protocol wire format as

@@ -14,6 +14,10 @@
 //	E2B_API_KEY  -> API key
 //	E2B_DOMAIN   -> domain
 //	E2B_TEMPLATE -> template (optional; picked from the cluster when unset)
+//
+// The storage options of Create are optional flags (-storage-class,
+// -access-mode, -size, -wait-success-seconds); without them the volume is
+// created from the cluster's default StorageClass.
 package main
 
 import (
@@ -55,17 +59,43 @@ func envOr(key, fallback string) string {
 
 func main() {
 	keep := flag.Bool("keep", false, "keep the created volume and sandbox instead of cleaning them up")
+	storageClass := flag.String("storage-class", "", "x-e2b-kruise-volume-storage-class header for Create; empty uses the cluster's default StorageClass")
+	accessMode := flag.String("access-mode", "", "x-e2b-kruise-volume-access-mode header for Create; empty relies on the default StorageClass annotation")
+	size := flag.String("size", "", "x-e2b-kruise-volume-size header for Create; empty relies on the default StorageClass annotation")
+	waitSuccessSeconds := flag.String("wait-success-seconds", "", "x-e2b-kruise-volume-wait-success-seconds header for Create; empty omits the header")
 	flag.Parse()
 
-	if err := run(context.Background(), *keep); err != nil {
+	if err := run(context.Background(), *keep, storageCreateOpts(*storageClass, *accessMode, *size, *waitSuccessSeconds)); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// storageCreateOpts turns the storage flags into the Create options: the
+// Agents storage options are sent as the raw x-e2b-kruise-volume-* headers
+// through WithHeaders. Only the flags that are set are sent; with none set,
+// Create relies on the cluster's default StorageClass and its annotations.
+func storageCreateOpts(storageClass, accessMode, size, waitSuccessSeconds string) []sandbox.ConnectionConfigOption {
+	headers := map[string]string{}
+	for header, value := range map[string]string{
+		"x-e2b-kruise-volume-storage-class":        storageClass,
+		"x-e2b-kruise-volume-access-mode":          accessMode,
+		"x-e2b-kruise-volume-size":                 size,
+		"x-e2b-kruise-volume-wait-success-seconds": waitSuccessSeconds,
+	} {
+		if value != "" {
+			headers[header] = value
+		}
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return []sandbox.ConnectionConfigOption{sandbox.WithHeaders(headers)}
 }
 
 // run executes the example and returns the first failed check, so the
 // deferred cleanup runs before main exits with a non-zero status; a failed
 // cleanup is reported as an error as well, so a leaked volume does not exit 0.
-func run(ctx context.Context, keep bool) (err error) {
+func run(ctx context.Context, keep bool, createOpts []sandbox.ConnectionConfigOption) (err error) {
 	apiKey := envOr("E2B_API_KEY", defaultAPIKey)
 	domain := envOr("E2B_DOMAIN", defaultDomain)
 	// E2B_TEMPLATE is optional: when unset, a template is picked from the
@@ -73,7 +103,7 @@ func run(ctx context.Context, keep bool) (err error) {
 	// cluster may not have.
 	template := os.Getenv("E2B_TEMPLATE")
 	fmt.Printf("========== E2B Volume subPath Go SDK Example ==========\n")
-	fmt.Printf("Config: domain=%s, template=%s\n", domain, envOr("E2B_TEMPLATE", "(auto)"))
+	fmt.Printf("Config: domain=%s, template=%s, storage headers=%d\n", domain, envOr("E2B_TEMPLATE", "(auto)"), len(createOpts))
 
 	configOpts := []sandbox.ConnectionConfigOption{
 		sandbox.WithAPIKey(apiKey),
@@ -94,7 +124,7 @@ func run(ctx context.Context, keep bool) (err error) {
 	// then hand back the volume a previous -keep run left behind.
 	volumeName := fmt.Sprintf("go-sdk-subpath-example-%d", time.Now().UnixNano())
 	fmt.Printf("\n--- Creating volume: %s ---\n", volumeName)
-	vol, err := volApi.Create(ctx, volumeName)
+	vol, err := volApi.Create(ctx, volumeName, createOpts...)
 	if err != nil {
 		return fmt.Errorf("failed to create volume: %w", err)
 	}
@@ -197,13 +227,15 @@ func run(ctx context.Context, keep bool) (err error) {
 	}
 
 	// Each file is read back through the whole-volume mount and its content
-	// checked, so a listing alone cannot stand in for the data.
-	for _, f := range []struct{ rel, want string }{{"data/hello.txt", "hello from data"}, {"logs/app.log", "line from logs"}} {
+	// compared as is, including the trailing newline echo writes, so extra
+	// whitespace or a missing newline counts as a difference; a listing alone
+	// cannot stand in for the data.
+	for _, f := range []struct{ rel, want string }{{"data/hello.txt", "hello from data\n"}, {"logs/app.log", "line from logs\n"}} {
 		fmt.Printf("\n[4] Reading %s through %s\n", f.rel, mountWhole)
 		if code, out, err := runInSandbox(ctx, sb, fmt.Sprintf("cat %s/%s", mountWhole, f.rel)); err != nil || code != 0 {
 			return fmt.Errorf("reading %s through the whole-volume mount: exit=%d err=%v", f.rel, code, err)
-		} else if strings.TrimSpace(out) != f.want {
-			return fmt.Errorf("%s reads %q through the whole-volume mount, want %q", f.rel, strings.TrimSpace(out), f.want)
+		} else if out != f.want {
+			return fmt.Errorf("%s reads %q through the whole-volume mount, want %q", f.rel, out, f.want)
 		}
 	}
 
@@ -306,7 +338,7 @@ func runInSandbox(ctx context.Context, sb *sandbox.Sandbox, cmd string) (int32, 
 // stdout without trailing newline gets one, so the next line starts cleanly.
 func printCommandOutput(code int32, stdout, stderr string) {
 	fmt.Printf("    Exit: %d, Stdout: %s", code, stdout)
-	if stdout != "" && !strings.HasSuffix(stdout, "\n") {
+	if !strings.HasSuffix(stdout, "\n") {
 		fmt.Println()
 	}
 	if stderr != "" {

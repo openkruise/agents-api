@@ -33,6 +33,9 @@ const (
 	// mountPathB mounts a second volume next to the first one, to show that
 	// each mount is isolated to its own volume.
 	mountPathB = mountPath + "-b"
+	// csiMountRoot is where the CSI driver exposes the volume mounts inside
+	// the sandbox: each mount path is a symlink into this directory.
+	csiMountRoot = "/run/csi/mount-root/"
 )
 
 // envOr returns the value of the environment variable key, or fallback when
@@ -46,18 +49,44 @@ func envOr(key, fallback string) string {
 
 func main() {
 	keep := flag.Bool("keep", false, "keep the created volume and sandbox instead of cleaning them up")
+	storageClass := flag.String("storage-class", "", "x-e2b-kruise-volume-storage-class header for Create; empty uses the cluster's default StorageClass")
+	accessMode := flag.String("access-mode", "", "x-e2b-kruise-volume-access-mode header for Create; empty relies on the default StorageClass annotation")
+	size := flag.String("size", "", "x-e2b-kruise-volume-size header for Create; empty relies on the default StorageClass annotation")
+	waitSuccessSeconds := flag.String("wait-success-seconds", "", "x-e2b-kruise-volume-wait-success-seconds header for Create; empty omits the header")
 	flag.Parse()
 
-	if err := run(context.Background(), *keep); err != nil {
+	if err := run(context.Background(), *keep, storageCreateOpts(*storageClass, *accessMode, *size, *waitSuccessSeconds)); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// storageCreateOpts turns the storage flags into the Create options: the
+// Agents storage options are sent as the raw x-e2b-kruise-volume-* headers
+// through WithHeaders. Only the flags that are set are sent; with none set,
+// Create relies on the cluster's default StorageClass and its annotations.
+func storageCreateOpts(storageClass, accessMode, size, waitSuccessSeconds string) []sandbox.ConnectionConfigOption {
+	headers := map[string]string{}
+	for header, value := range map[string]string{
+		"x-e2b-kruise-volume-storage-class":        storageClass,
+		"x-e2b-kruise-volume-access-mode":          accessMode,
+		"x-e2b-kruise-volume-size":                 size,
+		"x-e2b-kruise-volume-wait-success-seconds": waitSuccessSeconds,
+	} {
+		if value != "" {
+			headers[header] = value
+		}
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return []sandbox.ConnectionConfigOption{sandbox.WithHeaders(headers)}
 }
 
 // run executes the example and returns the first failed check, so the deferred
 // cleanup in this function runs before main exits with a non-zero status;
 // log.Fatal inside would skip it and leak the volumes. A failed cleanup is
 // reported as an error as well, so a leaked volume does not exit 0 either.
-func run(ctx context.Context, keep bool) (err error) {
+func run(ctx context.Context, keep bool, createOpts []sandbox.ConnectionConfigOption) (err error) {
 	apiKey := envOr("E2B_API_KEY", defaultAPIKey)
 	domain := envOr("E2B_DOMAIN", defaultDomain)
 	// E2B_TEMPLATE is optional: when unset, a template is picked from the
@@ -67,7 +96,7 @@ func run(ctx context.Context, keep bool) (err error) {
 	volumeName := fmt.Sprintf("go-sdk-example-%d", time.Now().UnixNano())
 
 	fmt.Println("========== E2B Volume Go SDK Example ==========")
-	fmt.Printf("Config: domain=%s, template=%s\n", domain, envOr("E2B_TEMPLATE", "(auto)"))
+	fmt.Printf("Config: domain=%s, template=%s, storage headers=%d\n", domain, envOr("E2B_TEMPLATE", "(auto)"), len(createOpts))
 
 	// ========== 1. Connection Configuration ==========
 	configOpts := []sandbox.ConnectionConfigOption{
@@ -99,7 +128,7 @@ func run(ctx context.Context, keep bool) (err error) {
 	}
 
 	fmt.Printf("\n--- Creating volume: %s ---\n", volumeName)
-	vol, err := volApi.Create(ctx, volumeName)
+	vol, err := volApi.Create(ctx, volumeName, createOpts...)
 	if err != nil {
 		return fmt.Errorf("failed to create volume: %w", err)
 	}
@@ -147,7 +176,7 @@ func run(ctx context.Context, keep bool) (err error) {
 	// A second volume, mounted next to the first one, shows that each mount
 	// is isolated to its own volume.
 	fmt.Printf("\n--- Creating second volume: %s-b ---\n", volumeName)
-	volB, err = volApi.Create(ctx, volumeName+"-b")
+	volB, err = volApi.Create(ctx, volumeName+"-b", createOpts...)
 	if err != nil {
 		return fmt.Errorf("failed to create second volume: %w", err)
 	}
@@ -184,15 +213,29 @@ func run(ctx context.Context, keep bool) (err error) {
 		}()
 	}
 
-	// Each mount point is a symlink into the CSI mount root whose target ends
-	// in md5(mount path): it is stable per path across runs and says nothing
-	// about which volume is mounted, so the isolation check below is what
-	// tells the mounts apart. The files are written from inside the sandbox: the
-	// Agents server does not serve the volume content API (/volumecontent), so
-	// the SDK offers no content methods.
+	// Both mount points must be the requested volume mounts, not plain
+	// writable directories: the isolation check below would pass on those as
+	// well. The CSI driver exposes a mount as a symlink into its mount root, so
+	// the symlink and its target are asserted first. The target ends in
+	// md5(mount path), which is stable per path and says nothing about which
+	// volume is mounted, so it does not replace the isolation check. The files
+	// are written from inside the sandbox: the Agents server does not serve the
+	// volume content API (/volumecontent), so the SDK offers no content
+	// methods.
 	fmt.Println("\n[0] Checking the mounts inside the sandbox")
 	if code, _, err := runInSandbox(ctx, sb, fmt.Sprintf("ls -la /mnt/ ; ls -la %s/ %s/", mountPath, mountPathB)); err != nil || code != 0 {
 		return fmt.Errorf("listing the mount points: exit=%d err=%v", code, err)
+	}
+
+	fmt.Println("\n[0a] Checking that both mount points are CSI mounts")
+	for _, m := range []string{mountPath, mountPathB} {
+		if code, out, err := runInSandbox(ctx, sb, fmt.Sprintf("readlink %s", m)); err != nil || code != 0 {
+			return fmt.Errorf("%s is not a mounted symlink (a plain directory instead): exit=%d err=%v", m, code, err)
+		} else if !strings.HasPrefix(strings.TrimSpace(out), csiMountRoot) {
+			return fmt.Errorf("%s points to %q, want a path under %s", m, strings.TrimSpace(out), csiMountRoot)
+		} else {
+			fmt.Printf("    %s -> %s\n", m, strings.TrimSpace(out))
+		}
 	}
 
 	// Each mount must be its own volume. A failed cat proves nothing (the
@@ -387,7 +430,7 @@ func runInSandbox(ctx context.Context, sb *sandbox.Sandbox, cmd string) (int32, 
 // stdout without trailing newline gets one, so the next line starts cleanly.
 func printCommandOutput(code int32, stdout, stderr string) {
 	fmt.Printf("    Exit: %d, Stdout: %s", code, stdout)
-	if stdout != "" && !strings.HasSuffix(stdout, "\n") {
+	if !strings.HasSuffix(stdout, "\n") {
 		fmt.Println()
 	}
 	if stderr != "" {
