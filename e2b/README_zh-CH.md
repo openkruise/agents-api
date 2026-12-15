@@ -281,7 +281,10 @@ volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(
 
 // 创建 volume 并写入文件
 vol, err := volApi.Create(ctx, "my-vol")
-if _, err := vol.WriteFile(ctx, "data/hello.txt", []byte("Hello, volume!")); err != nil {
+if err != nil {
+	log.Fatal(err)
+}
+if _, err := vol.WriteFile(ctx, "data/hello.txt", []byte("Hello, volume!"), nil); err != nil {
 	log.Fatal(err)
 }
 
@@ -319,12 +322,12 @@ sb, err := e2b.Create(ctx, "code-interpreter",
 | 方法                                                   | 说明                                                                   |
 |------------------------------------------------------|----------------------------------------------------------------------|
 | `Create(ctx, name, opts...) (*Volume, error)`        | 创建 volume（官方：`Volume.create`）；支持下面列出的 Agents 存储选项 |
-| `Connect(ctx, volumeID, opts...) (*Volume, error)`   | 按 ID 连接已存在的 volume，走 Agents 的 `POST /volumes/connect` 路由（官方：`Volume.connect`）；404 返回 `*VolumeNotFoundError` |
+| `Connect(ctx, volumeID, opts...) (*Volume, error)`   | 按 ID 连接已存在的 volume，通过 `GET /volumes/{volumeID}` 解析（官方：`Volume.connect`）；404 返回 `*VolumeNotFoundError` |
 | `GetInfo(ctx, volumeID, opts...) (*VolumeAndToken, error)` | 返回 volume 信息和 token；404 返回 `*VolumeNotFoundError`（官方：`Volume.getInfo`）            |
-| `List(ctx, opts...) ([]VolumeInfo, error)`           | 列出全部 volume；响应体为空时返回空列表（官方：`Volume.list`）                                     |
+| `List(ctx, opts...) ([]VolumeInfo, error)`           | 列出全部 volume；响应体为 `null` 或空时返回空列表（官方：`Volume.list`）                                     |
 | `Destroy(ctx, volumeID, opts...) (bool, error)`      | 删除 volume；不存在时返回 `false, nil`（官方：`Volume.destroy`）                                |
 
-`Create` 的 Agents 存储选项（对应 `x-e2b-kruise-volume-*` 扩展请求头；未设置的项使用服务端 StorageClass 的默认值）：
+`Create` 的 Agents 存储选项（对应 `x-e2b-kruise-volume-*` 扩展请求头）。未传的项只有在 StorageClass 带有 `e2b.agents.kruise.io/default-volume-size` / `e2b.agents.kruise.io/default-volume-access-mode` 注解时才会被填充；access mode 是必填的，既不传请求头又没有注解时 `Create` 返回 400，size 同理。显式传入 0 或负数 size 会被拒绝，且仅支持 `Immediate` 绑定模式的 StorageClass（`WaitForFirstConsumer` 会被拒绝）：
 
 | 选项                                        | 请求头                                     | 含义                                                        |
 |---------------------------------------------|--------------------------------------------|-------------------------------------------------------------|

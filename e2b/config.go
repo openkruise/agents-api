@@ -51,6 +51,10 @@ type ConnectionConfig struct {
 	Debug bool
 	// RequestTimeout is the timeout for HTTP requests.
 	RequestTimeout time.Duration
+	// requestTimeoutSet records that RequestTimeout was set explicitly
+	// (NewConnectionConfig default excluded) through WithRequestTimeout, so
+	// per-call overrides can be detected by fact rather than by value.
+	requestTimeoutSet bool
 	// RuntimePort is the port for the runtime service inside the sandbox.
 	RuntimePort int
 	// CodeInterpreterPort is the port for the code-interpreter service inside
@@ -162,6 +166,7 @@ func WithDebug(debug bool) ConnectionConfigOption {
 func WithRequestTimeout(timeout time.Duration) ConnectionConfigOption {
 	return func(c *ConnectionConfig) {
 		c.RequestTimeout = timeout
+		c.requestTimeoutSet = true
 	}
 }
 
@@ -375,11 +380,22 @@ func (c *ConnectionConfig) NewAPIClient() *api.APIClient {
 }
 
 // withOptions returns a copy of c with the given options applied, for
-// per-call connection overrides. The shared OpenAPI client is not carried
-// over, so overrides never leak into the base config.
+// per-call connection overrides. The copy is made field by field on purpose:
+// a shallow copy would carry apiClientOnce (a sync.Once, which go vet flags
+// as a lock copy) and share the OpenAPI client, so overrides could leak into
+// the base config. When a field is added to ConnectionConfig, add it here as
+// well. Headers is cloned for the same reason: an option mutating the map must
+// not affect the base config.
 func (c *ConnectionConfig) withOptions(opts ...ConnectionConfigOption) *ConnectionConfig {
 	if len(opts) == 0 {
 		return c
+	}
+	var headers map[string]string
+	if c.Headers != nil {
+		headers = make(map[string]string, len(c.Headers))
+		for k, v := range c.Headers {
+			headers[k] = v
+		}
 	}
 	derived := &ConnectionConfig{
 		APIKey:                   c.APIKey,
@@ -391,9 +407,10 @@ func (c *ConnectionConfig) withOptions(opts ...ConnectionConfigOption) *Connecti
 		SandboxBaseURL:           c.SandboxBaseURL,
 		Debug:                    c.Debug,
 		RequestTimeout:           c.RequestTimeout,
+		requestTimeoutSet:        c.requestTimeoutSet,
 		RuntimePort:              c.RuntimePort,
 		CodeInterpreterPort:      c.CodeInterpreterPort,
-		Headers:                  c.Headers,
+		Headers:                  headers,
 		HTTPClient:               c.HTTPClient,
 		VolumeAPIURL:             c.VolumeAPIURL,
 		VolumeStorageClass:       c.VolumeStorageClass,

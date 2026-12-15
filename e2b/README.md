@@ -287,7 +287,10 @@ volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(
 
 // Create a volume and write a file into it
 vol, err := volApi.Create(ctx, "my-vol")
-if _, err := vol.WriteFile(ctx, "data/hello.txt", []byte("Hello, volume!")); err != nil {
+if err != nil {
+	log.Fatal(err)
+}
+if _, err := vol.WriteFile(ctx, "data/hello.txt", []byte("Hello, volume!"), nil); err != nil {
 	log.Fatal(err)
 }
 
@@ -325,12 +328,12 @@ Every method accepts per-call `ConnectionConfigOption` overrides (`opts ...Conne
 | Method                                                      | Description                                                                                   |
 |-------------------------------------------------------------|-----------------------------------------------------------------------------------------------|
 | `Create(ctx, name, opts...) (*Volume, error)`               | Create a volume (official: `Volume.create`); accepts the Agents storage options below |
-| `Connect(ctx, volumeID, opts...) (*Volume, error)`          | Connect to an existing volume by ID, through the Agents `POST /volumes/connect` route (official: `Volume.connect`); 404 returns `*VolumeNotFoundError` |
+| `Connect(ctx, volumeID, opts...) (*Volume, error)`          | Connect to an existing volume by ID, resolved through `GET /volumes/{volumeID}` (official: `Volume.connect`); 404 returns `*VolumeNotFoundError` |
 | `GetInfo(ctx, volumeID, opts...) (*VolumeAndToken, error)`  | Volume info + token; 404 returns `*VolumeNotFoundError` (official: `Volume.getInfo`)            |
-| `List(ctx, opts...) ([]VolumeInfo, error)`                  | List all volumes; a missing body yields an empty list (official: `Volume.list`)                 |
+| `List(ctx, opts...) ([]VolumeInfo, error)`                  | List all volumes; a null or empty body yields an empty list (official: `Volume.list`) |
 | `Destroy(ctx, volumeID, opts...) (bool, error)`             | Delete a volume; returns `false, nil` when it does not exist (official: `Volume.destroy`)       |
 
-Agents storage options for `Create` (the `x-e2b-kruise-volume-*` extension headers; each one left out takes the server-side StorageClass default):
+Agents storage options for `Create` (the `x-e2b-kruise-volume-*` extension headers). A header left out is filled from the StorageClass annotations `e2b.agents.kruise.io/default-volume-size` and `e2b.agents.kruise.io/default-volume-access-mode` when they exist; the access mode is required, so a `Create` without either the header or the annotation fails with 400, as does an omitted size without its annotation. An explicit zero or negative size is rejected, and only StorageClasses with the `Immediate` binding mode are supported (`WaitForFirstConsumer` is rejected):
 
 | Option                                        | Header                                     | Meaning                                                        |
 |-----------------------------------------------|--------------------------------------------|----------------------------------------------------------------|

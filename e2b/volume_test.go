@@ -69,19 +69,6 @@ func TestVolumeApiLifecycle(t *testing.T) {
 	mux.HandleFunc("/volumes/missing", func(w http.ResponseWriter, r *http.Request) {
 		respondJSON(t, w, http.StatusNotFound, `{"code":404,"message":"Volume not found: missing"}`)
 	})
-	// The Agents-specific connect route: a pure lookup by volume ID that
-	// returns name and volumeID only (no token).
-	mux.HandleFunc("/volumes/connect", func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		gotMethod = r.Method
-		data, _ := io.ReadAll(r.Body)
-		gotBody = strings.TrimSpace(string(data))
-		if strings.Contains(gotBody, `"missing"`) {
-			respondJSON(t, w, http.StatusNotFound, `{"code":404,"message":"Volume not found"}`)
-			return
-		}
-		respondJSON(t, w, http.StatusOK, `{"volumeID":"vol-1","name":"my-volume"}`)
-	})
 
 	ctx := context.Background()
 	api := NewVolumeApi(cfg)
@@ -105,15 +92,16 @@ func TestVolumeApiLifecycle(t *testing.T) {
 		t.Errorf("GetInfo path=%q info=%+v", gotPath, info)
 	}
 
-	// connect goes through POST /volumes/connect with the ID in the body.
+	// connect resolves the volume through the same GET /volumes/{id} lookup.
+	gotPath, gotMethod = "", ""
 	connected, err := api.Connect(ctx, "vol-1")
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	if gotPath != "/volumes/connect" || gotMethod != http.MethodPost || gotBody != `{"name":"vol-1"}` {
-		t.Errorf("Connect request = %s %s %s", gotMethod, gotPath, gotBody)
+	if gotPath != "/volumes/vol-1" || gotMethod != http.MethodGet {
+		t.Errorf("Connect request = %s %s", gotMethod, gotPath)
 	}
-	if connected.VolumeID != "vol-1" || connected.Name != "my-volume" || connected.Token != "" {
+	if connected.VolumeID != "vol-1" || connected.Name != "my-volume" || connected.Token != "tok" {
 		t.Errorf("Connect returned %+v", connected)
 	}
 
@@ -199,9 +187,10 @@ func TestVolumeApiCreateHeaders(t *testing.T) {
 }
 
 func TestVolumeApiListEmptyBody(t *testing.T) {
+	// A truly empty 200 body is an empty list, not a decode error.
 	cfg, mux := newVolumeTestServer(t)
 	mux.HandleFunc("/volumes", func(w http.ResponseWriter, r *http.Request) {
-		respondJSON(t, w, http.StatusOK, `null`)
+		w.WriteHeader(http.StatusOK)
 	})
 	volumes, err := NewVolumeApi(cfg).List(context.Background())
 	if err != nil {
@@ -467,11 +456,270 @@ func TestVolumeCustomHTTPClientTimeout(t *testing.T) {
 	}
 }
 
+// A per-call WithRequestTimeout overrides the 1-hour file timeout, including
+// when the value equals the connection-wide request timeout.
+func TestVolumeFileTimeoutPerCallOverride(t *testing.T) {
+	cfg := NewConnectionConfig()
+	if got := volumeFileTimeoutFor(cfg); got != time.Hour {
+		t.Errorf("default file timeout = %v, want 1h", got)
+	}
+	// 60s per-call override -> 60s, not the 1-hour default.
+	derived := cfg.withOptions(WithRequestTimeout(60 * time.Second))
+	if got := volumeFileTimeoutFor(derived); got != 60*time.Second {
+		t.Errorf("per-call file timeout = %v, want 60s", got)
+	}
+	// A value equal to the connection timeout is still a per-call override.
+	cfg.RequestTimeout = 60 * time.Second
+	derived = cfg.withOptions(WithRequestTimeout(60 * time.Second))
+	if got := volumeFileTimeoutFor(derived); got != 60*time.Second {
+		t.Errorf("equal-value override file timeout = %v, want 60s", got)
+	}
+	// Without a per-call option the connection-wide timeout never applies to
+	// file requests.
+	if got := volumeFileTimeoutFor(cfg); got != time.Hour {
+		t.Errorf("base config file timeout = %v, want 1h", got)
+	}
+}
+
+// A custom header cannot override the API key or the volume token.
+func TestVolumeCustomHeadersDoNotOverrideAuth(t *testing.T) {
+	cfg, mux := newVolumeTestServer(t)
+	var gotKey, gotAuth string
+	mux.HandleFunc("/volumes", func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("X-API-Key")
+		respondJSON(t, w, http.StatusOK, `[]`)
+	})
+	mux.HandleFunc("/volumecontent/vol-1/path", func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		respondJSON(t, w, http.StatusOK, volumeStatJSON)
+	})
+	cfg.Headers = map[string]string{"X-API-Key": "evil", "Authorization": "Bearer evil"}
+
+	if _, err := NewVolumeApi(cfg).List(context.Background()); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if gotKey != "test-key" {
+		t.Errorf("custom header overrode X-API-Key: %q", gotKey)
+	}
+	if _, err := NewVolume("vol-1", "v", "tok", "", cfg).GetInfo(context.Background(), "/x"); err != nil {
+		t.Fatalf("GetInfo: %v", err)
+	}
+	if gotAuth != "Bearer tok" {
+		t.Errorf("custom header overrode Authorization: %q", gotAuth)
+	}
+}
+
+// Destroy returns an error on 5xx.
+func TestVolumeApiDestroyServerError(t *testing.T) {
+	cfg, mux := newVolumeTestServer(t)
+	mux.HandleFunc("/volumes/vol-1", func(w http.ResponseWriter, r *http.Request) {
+		respondJSON(t, w, http.StatusInternalServerError, `{"message":"boom"}`)
+	})
+	if ok, err := NewVolumeApi(cfg).Destroy(context.Background(), "vol-1"); err == nil || ok {
+		t.Errorf("Destroy 500 = %v, %v; want false, error", ok, err)
+	}
+}
+
+// ReadFileStream maps a non-2xx handshake to the typed errors.
+func TestVolumeReadFileStreamNon2xx(t *testing.T) {
+	cfg, mux := newVolumeTestServer(t)
+	mux.HandleFunc("/volumecontent/vol-1/file", func(w http.ResponseWriter, r *http.Request) {
+		respondJSON(t, w, http.StatusForbidden, `{"code":"forbidden","message":"denied"}`)
+	})
+	rc, err := NewVolume("vol-1", "v", "tok", "", cfg).ReadFileStream(context.Background(), "/f", nil)
+	if err == nil || rc != nil {
+		t.Fatalf("ReadFileStream 403 = %v, %v; want error, nil reader", err, rc)
+	}
+	var volumeErr *VolumeError
+	if !errors.As(err, &volumeErr) || volumeErr.StatusCode != http.StatusForbidden {
+		t.Errorf("ReadFileStream 403 error = %v", err)
+	}
+}
+
+// The handshake timeout bounds the wait for the response headers and is the
+// request timeout, not the idle timeout.
+func TestVolumeReadFileStreamHandshakeTimeout(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+	cfg := NewConnectionConfig(WithAPIURL(server.URL), WithRequestTimeout(50*time.Millisecond))
+	_, err := NewVolume("vol-1", "v", "tok", "", cfg).ReadFileStream(context.Background(), "/f", nil)
+	// The handshake timer cancels the request context, which surfaces as a
+	// context.Canceled error.
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Errorf("handshake timeout error = %v", err)
+	}
+}
+
+// Close may be called while a Read is blocked on the stream.
+func TestVolumeReadFileStreamConcurrentClose(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			_, _ = w.Write([]byte("first"))
+			f.Flush()
+		}
+		<-release
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+
+	cfg := NewConnectionConfig(WithAPIURL(server.URL))
+	idle := 10 * time.Second
+	rc, err := NewVolume("vol-1", "v", "tok", "", cfg).ReadFileStream(context.Background(), "/f", &VolumeReadOpts{StreamIdleTimeout: &idle})
+	if err != nil {
+		t.Fatalf("ReadFileStream: %v", err)
+	}
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		buf := make([]byte, 32)
+		for {
+			if _, err := rc.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(50 * time.Millisecond)
+	_ = rc.Close()
+	select {
+	case <-readDone:
+	case <-time.After(5 * time.Second):
+		t.Error("Read did not return after Close")
+	}
+}
+
+// The content plane maps 401/429/503 to the same typed errors as the control
+// plane.
+func TestVolumeContentErrorMappingTyped(t *testing.T) {
+	cases := []struct {
+		status int
+		check  func(error) bool
+	}{
+		{http.StatusUnauthorized, func(err error) bool {
+			var e *AuthenticationError
+			return errors.As(err, &e)
+		}},
+		{http.StatusTooManyRequests, func(err error) bool {
+			var e *RateLimitError
+			return errors.As(err, &e)
+		}},
+		{http.StatusServiceUnavailable, func(err error) bool {
+			var e *ServiceBusyError
+			return errors.As(err, &e)
+		}},
+	}
+	for _, tc := range cases {
+		cfg, mux := newVolumeTestServer(t)
+		status := tc.status
+		mux.HandleFunc("/volumecontent/vol-1/path", func(w http.ResponseWriter, r *http.Request) {
+			respondJSON(t, w, status, `{}`)
+		})
+		_, err := NewVolume("vol-1", "v", "tok", "", cfg).GetInfo(context.Background(), "/x")
+		if err == nil || !tc.check(err) {
+			t.Errorf("status %d: error = %v", status, err)
+		}
+	}
+}
+
+// Under ProtocolPrivate the content API stays on the path-based gateway URL
+// even when the volume carries a BYOC domain.
+func TestVolumeContentBaseURLProtocolPrivate(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer server.Close()
+
+	cfg := NewConnectionConfig(WithAPIURL(server.URL+"/api"), WithProtocol(ProtocolPrivate))
+	if got := NewVolume("v", "v", "t", "custom.example.com", cfg).contentBaseURL(cfg); got != cfg.GetAPIURL() {
+		t.Errorf("ProtocolPrivate base URL = %q, want the gateway API URL %q", got, cfg.GetAPIURL())
+	}
+	if got := NewVolume("v", "v", "t", "", cfg).contentBaseURL(cfg); got != cfg.GetAPIURL() {
+		t.Errorf("ProtocolPrivate base URL without domain = %q", got)
+	}
+}
+
+// E2B_VOLUME_API_URL is read at config creation and wins over the API URL.
+func TestVolumeContentBaseURLEnvVar(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer server.Close()
+	t.Setenv("E2B_VOLUME_API_URL", server.URL+"/volumeapi")
+
+	cfg := NewConnectionConfig(WithAPIURL(server.URL + "/api"))
+	if got := NewVolume("v", "v", "t", "", cfg).contentBaseURL(cfg); got != server.URL+"/volumeapi" {
+		t.Errorf("env base URL = %q", got)
+	}
+}
+
+// Volume IDs and paths with special characters are escaped on the wire.
+func TestVolumeEscaping(t *testing.T) {
+	cfg, mux := newVolumeTestServer(t)
+	var gotVolumePath, gotQueryPath, gotControlPath string
+	mux.HandleFunc("/volumecontent/", func(w http.ResponseWriter, r *http.Request) {
+		gotVolumePath = r.URL.Path
+		gotQueryPath = r.URL.Query().Get("path")
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/volumes/", func(w http.ResponseWriter, r *http.Request) {
+		gotControlPath = r.URL.Path
+		respondJSON(t, w, http.StatusOK, `{"volumeID":"v","name":"v","token":"tok"}`)
+	})
+	if _, err := NewVolumeApi(cfg).GetInfo(context.Background(), "vol 1/2"); err != nil {
+		t.Fatalf("GetInfo special ID: %v", err)
+	}
+	if gotControlPath != "/volumes/vol 1/2" {
+		t.Errorf("control-plane path = %q", gotControlPath)
+	}
+	if _, err := NewVolume("vol 1/2", "v", "tok", "", cfg).ReadFile(context.Background(), "/a b/?.txt"); err != nil {
+		t.Fatalf("ReadFile special path: %v", err)
+	}
+	if gotVolumePath != "/volumecontent/vol 1/2/file" || gotQueryPath != "/a b/?.txt" {
+		t.Errorf("content path = %q query path = %q", gotVolumePath, gotQueryPath)
+	}
+}
+
+func TestVolumeWriteFileStreamChunked(t *testing.T) {
+	cfg, mux := newVolumeTestServer(t)
+	const payload = "chunked-payload"
+	var gotLength int64
+	var gotTE string
+	mux.HandleFunc("/volumecontent/vol-1/file", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		gotLength = r.ContentLength
+		gotTE = strings.Join(r.TransferEncoding, ",")
+		data, _ := io.ReadAll(r.Body)
+		if string(data) != payload {
+			t.Errorf("uploaded %q", data)
+		}
+		respondJSON(t, w, http.StatusCreated, volumeStatJSON)
+	})
+	reader := struct{ io.Reader }{io.MultiReader(strings.NewReader("chunked-"), strings.NewReader("payload"))}
+	if _, err := NewVolume("vol-1", "v", "tok", "", cfg).WriteFileStream(context.Background(), "/s", reader, nil); err != nil {
+		t.Fatalf("WriteFileStream: %v", err)
+	}
+	if gotLength != -1 || gotTE != "chunked" {
+		t.Errorf("ContentLength = %d, Transfer-Encoding = %q; want -1, chunked", gotLength, gotTE)
+	}
+}
+
 func TestVolumeWriteAndReadStream(t *testing.T) {
 	cfg, mux := newVolumeTestServer(t)
 	const payload = "streamed-data"
 	mux.HandleFunc("/volumecontent/vol-1/file", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut {
+			// strings.Reader has a known length, so net/http sets ContentLength
+			// instead of chunking; the chunked path is covered by
+			// TestVolumeWriteFileStreamChunked.
 			if r.ContentLength != int64(len(payload)) {
 				t.Errorf("chunked upload ContentLength = %d", r.ContentLength)
 			}

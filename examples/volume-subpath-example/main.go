@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	agentsv1alpha1 "github.com/openkruise/agents-api/agents/v1alpha1"
 	sandbox "github.com/openkruise/agents-api/e2b"
@@ -214,7 +215,9 @@ func listTemplates(ctx context.Context, cfg *sandbox.ConnectionConfig) []string 
 		return nil
 	}
 	req.Header.Set("X-API-Key", cfg.APIKey)
-	resp, err := http.DefaultClient.Do(req)
+	// http.DefaultClient has no timeout; bound the listing so an unresponsive
+	// endpoint cannot hang the example.
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
 		fmt.Printf("    Error listing templates: %v\n", err)
 		return nil

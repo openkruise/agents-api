@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -21,7 +22,7 @@ import (
 // timeout through WithRequestTimeout.
 const volumeFileTimeout = time.Hour
 
-var errVolumeResponseDataMissing = errors.New("Response data is missing")
+var errVolumeResponseDataMissing = errors.New("response data is missing")
 
 // VolumeFileType is the type of a volume entry (official: VolumeFileType).
 type VolumeFileType string
@@ -107,15 +108,22 @@ type VolumeApi struct {
 	config *ConnectionConfig
 }
 
-// NewVolumeApi creates a new VolumeApi instance.
+// NewVolumeApi creates a new VolumeApi instance. A nil config defaults to
+// NewConnectionConfig().
 func NewVolumeApi(config *ConnectionConfig) *VolumeApi {
+	if config == nil {
+		config = NewConnectionConfig()
+	}
 	return &VolumeApi{config: config}
 }
 
 // Create creates a new volume (official: Volume.create). The Agents storage
 // options (WithVolumeStorageClass, WithVolumeAccessMode, WithVolumeSize,
-// WithVolumeWaitSuccessSeconds) are sent as the matching extension headers;
-// the ones left empty take the server-side StorageClass defaults.
+// WithVolumeWaitSuccessSeconds) are sent as the matching extension headers.
+// A header left out is filled only from the StorageClass annotations
+// e2b.agents.kruise.io/default-volume-size and
+// e2b.agents.kruise.io/default-volume-access-mode; the access mode is
+// required, so omitting it without the annotation fails with 400.
 func (a *VolumeApi) Create(ctx context.Context, name string, opts ...ConnectionConfigOption) (*Volume, error) {
 	cfg := a.config.withOptions(opts...)
 	var info VolumeAndToken
@@ -149,17 +157,15 @@ func volumeCreateHeaders(cfg *ConnectionConfig) map[string]string {
 }
 
 // Connect connects to an existing volume by ID (official: Volume.connect).
-// It uses the Agents-specific POST /volumes/connect route, which resolves the
-// volume by its ID. A missing volume returns *VolumeNotFoundError.
+// It resolves the volume through GET /volumes/{volumeID}, the same lookup
+// GetInfo uses; a missing volume returns *VolumeNotFoundError.
 func (a *VolumeApi) Connect(ctx context.Context, volumeID string, opts ...ConnectionConfigOption) (*Volume, error) {
 	cfg := a.config.withOptions(opts...)
-	notFound := &VolumeNotFoundError{VolumeError{StatusCode: http.StatusNotFound, Message: fmt.Sprintf("Volume %s not found", volumeID)}}
-	var info VolumeAndToken
-	resp, err := volumeAPIRequest(ctx, cfg, http.MethodPost, "/volumes/connect", map[string]string{"name": volumeID}, &info, nil)
-	if err := volumeControlResult(resp, err, notFound); err != nil {
+	info, err := a.GetInfo(ctx, volumeID, opts...)
+	if err != nil {
 		return nil, err
 	}
-	return volumeFromInfo(&info, cfg), nil
+	return volumeFromInfo(info, cfg), nil
 }
 
 // GetInfo returns information about a volume and its auth token
@@ -175,12 +181,16 @@ func (a *VolumeApi) GetInfo(ctx context.Context, volumeID string, opts ...Connec
 	return &info, nil
 }
 
-// List lists all volumes (official: Volume.list). A missing body yields an
-// empty list.
+// List lists all volumes (official: Volume.list). A null or empty body
+// yields an empty list.
 func (a *VolumeApi) List(ctx context.Context, opts ...ConnectionConfigOption) ([]VolumeInfo, error) {
 	cfg := a.config.withOptions(opts...)
 	var items []VolumeInfo
 	resp, err := volumeAPIRequest(ctx, cfg, http.MethodGet, "/volumes", nil, &items, nil)
+	if resp != nil && resp.StatusCode == http.StatusOK && errors.Is(err, errVolumeResponseDataMissing) {
+		// An empty 2xx body is an empty list, not an error.
+		return []VolumeInfo{}, nil
+	}
 	if err := volumeControlResult(resp, err, nil); err != nil {
 		return nil, err
 	}
@@ -207,12 +217,13 @@ func (a *VolumeApi) Destroy(ctx context.Context, volumeID string, opts ...Connec
 }
 
 // volumeAPIRequest sends a request to the volume control plane (/volumes) and
-// decodes the JSON body into out when it is not nil. The generated VolumesApi in
-// e2b/api predates the token/domain fields of the responses, so the control
-// plane is called directly; decoding is lenient because servers may send
-// fields beyond the spec. A non-2xx response is returned with a nil error and
-// its body still open, for volumeControlResult to map; a 2xx body is consumed
-// and closed here. extraHeaders are applied on top of the configured headers.
+// decodes the JSON body into out when it is not nil. The control plane is
+// called directly instead of through the generated VolumesApi in e2b/api so
+// that per-call connection options and the Agents extension headers apply
+// uniformly; decoding is lenient because servers may send fields beyond the
+// spec. A non-2xx response is returned with a nil error and its body still
+// open, for volumeControlResult to map; a 2xx body is consumed and closed
+// here. extraHeaders are applied on top of the configured headers.
 func volumeAPIRequest(ctx context.Context, cfg *ConnectionConfig, method, path string, body, out any, extraHeaders map[string]string) (*http.Response, error) {
 	var payload io.Reader
 	if body != nil {
@@ -226,11 +237,13 @@ func volumeAPIRequest(ctx context.Context, cfg *ConnectionConfig, method, path s
 	if err != nil {
 		return nil, err
 	}
+	volumeApplyHeaders(req, cfg.Headers)
+	volumeApplyHeaders(req, extraHeaders)
+	// Authentication headers are set last so that user-supplied headers
+	// cannot override them.
 	if cfg.APIKey != "" {
 		req.Header.Set("X-API-Key", cfg.APIKey)
 	}
-	volumeApplyHeaders(req, cfg.Headers)
-	volumeApplyHeaders(req, extraHeaders)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -405,7 +418,7 @@ func (v *Volume) Remove(ctx context.Context, path string, opts ...ConnectionConf
 // empty slice.
 func (v *Volume) ReadFile(ctx context.Context, path string, opts ...ConnectionConfigOption) ([]byte, error) {
 	cfg := v.config.withOptions(opts...)
-	resp, err := v.contentRequest(ctx, cfg.volumeClient(volumeFileTimeoutFor(v.config, cfg)), http.MethodGet, "/file", volumeQuery(path), nil, "", cfg)
+	resp, err := v.contentRequest(ctx, cfg.volumeClient(volumeFileTimeoutFor(cfg)), http.MethodGet, "/file", volumeQuery(path), nil, "", cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -431,7 +444,7 @@ func (v *Volume) ReadFile(ctx context.Context, path string, opts ...ConnectionCo
 // context is cancelled, or the idle timeout fires (see VolumeReadOpts).
 func (v *Volume) ReadFileStream(ctx context.Context, path string, opts *VolumeReadOpts, cfgOpts ...ConnectionConfigOption) (io.ReadCloser, error) {
 	cfg := v.config.withOptions(cfgOpts...)
-	timeout := volumeFileTimeoutFor(v.config, cfg)
+	timeout := volumeFileTimeoutFor(cfg)
 	idle := timeout
 	if opts != nil && opts.StreamIdleTimeout != nil {
 		idle = *opts.StreamIdleTimeout
@@ -462,8 +475,17 @@ func (v *Volume) ReadFileStream(ctx context.Context, path string, opts *VolumeRe
 		handshake.Stop()
 	}
 	// The idle timer only runs while a Read waits for a chunk (official: a
-	// per-chunk idle timeout), so it is armed by the first Read, not here.
-	return &idleTimeoutReadCloser{ReadCloser: resp.Body, idle: idle, cancel: cancel}, nil
+	// per-chunk idle timeout). It is created here and stopped right away, so
+	// Read only Reset/Stop it under the mutex and never assigns the field.
+	b := &idleTimeoutReadCloser{ReadCloser: resp.Body, idle: idle, cancel: cancel}
+	if idle > 0 {
+		b.timer = time.AfterFunc(idle, func() {
+			b.idleHit.Store(true)
+			b.cancel()
+		})
+		b.timer.Stop()
+	}
+	return b, nil
 }
 
 // WriteFile writes data to a file in the volume (official: Volume.writeFile
@@ -485,7 +507,7 @@ func (v *Volume) write(ctx context.Context, path string, data io.Reader, buffere
 	cfg := v.config.withOptions(cfgOpts...)
 	timeout := time.Duration(0)
 	if buffered {
-		timeout = volumeFileTimeoutFor(v.config, cfg)
+		timeout = volumeFileTimeoutFor(cfg)
 	}
 	query := volumeQuery(path)
 	volumeWriteQuery(query, opts)
@@ -500,12 +522,13 @@ func (v *Volume) write(ctx context.Context, path string, data io.Reader, buffere
 
 // contentBaseURL returns the base URL of the volume content API, following
 // the official resolution order: an explicit URL (E2B_VOLUME_API_URL /
-// WithVolumeAPIURL), then the volume's own domain (BYOC), then the API URL.
+// WithVolumeAPIURL), then the volume's own domain (BYOC, native protocol
+// only), then the API URL.
 func (v *Volume) contentBaseURL(c *ConnectionConfig) string {
 	if c.VolumeAPIURL != "" {
 		return strings.TrimRight(c.VolumeAPIURL, "/")
 	}
-	if v.Domain != "" {
+	if v.Domain != "" && c.Protocol == ProtocolNative {
 		return fmt.Sprintf("%s://api.%s", c.getScheme(), v.Domain)
 	}
 	return c.GetAPIURL()
@@ -524,6 +547,9 @@ func (v *Volume) contentRequest(ctx context.Context, client *http.Client, method
 	}
 	req.Header.Set("Authorization", "Bearer "+v.Token)
 	volumeApplyHeaders(req, cfg.Headers)
+	// Authentication headers are set last so that user-supplied headers
+	// cannot override them.
+	req.Header.Set("Authorization", "Bearer "+v.Token)
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -557,9 +583,11 @@ func (c *ConnectionConfig) volumeMetadataClient() *http.Client {
 // the official SDK (opts.requestTimeoutMs ?? FILE_TIMEOUT_MS) file requests
 // always use the 1-hour default unless the call passes its own request
 // timeout through WithRequestTimeout; the connection-wide request timeout
-// only applies to metadata requests.
-func volumeFileTimeoutFor(base, cfg *ConnectionConfig) time.Duration {
-	if cfg.RequestTimeout != base.RequestTimeout {
+// only applies to metadata requests. The override is detected through the
+// explicit requestTimeoutSet flag rather than by comparing values, so a
+// per-call value equal to the connection timeout still counts as an override.
+func volumeFileTimeoutFor(cfg *ConnectionConfig) time.Duration {
+	if cfg.requestTimeoutSet {
 		return cfg.RequestTimeout
 	}
 	return volumeFileTimeout
@@ -693,10 +721,12 @@ func volumeMetadataBody(metadata VolumeMetadataOpts) map[string]uint32 {
 
 // idleTimeoutReadCloser fails the stream when no chunk arrives within idle
 // while reading. A non-positive idle disables the limit. Close releases the
-// request.
+// request. timer is created once by ReadFileStream and afterwards only Reset
+// and Stop are called, both under mu, so Read and Close can run concurrently.
 type idleTimeoutReadCloser struct {
 	io.ReadCloser
 	idle    time.Duration
+	mu      sync.Mutex
 	timer   *time.Timer
 	cancel  context.CancelFunc
 	idleHit atomic.Bool
@@ -705,7 +735,8 @@ type idleTimeoutReadCloser struct {
 // VolumeStreamIdleTimeoutError is returned by Volume.ReadFileStream when no
 // chunk arrives within the idle timeout (official: TimeoutError
 // "Stream idle for Xms"). Unwrap returns the underlying read error; Timeout
-// reports true, so os.IsTimeout and net.Error recognize it.
+// reports true, so os.IsTimeout recognizes it. It deliberately does not
+// implement Temporary and therefore is not a net.Error.
 type VolumeStreamIdleTimeoutError struct {
 	Idle time.Duration
 	Err  error
@@ -720,22 +751,21 @@ func (e *VolumeStreamIdleTimeoutError) Unwrap() error { return e.Err }
 func (e *VolumeStreamIdleTimeoutError) Timeout() bool { return true }
 
 func (b *idleTimeoutReadCloser) Read(p []byte) (int, error) {
-	if b.idle > 0 {
-		if b.timer == nil {
-			b.timer = time.AfterFunc(b.idle, func() {
-				b.idleHit.Store(true)
-				b.cancel()
-			})
-		} else {
-			b.timer.Reset(b.idle)
-		}
+	b.mu.Lock()
+	if b.timer != nil {
+		b.timer.Reset(b.idle)
 	}
+	b.mu.Unlock()
 	n, err := b.ReadCloser.Read(p)
-	if b.idle > 0 {
+	b.mu.Lock()
+	if b.timer != nil {
 		b.timer.Stop()
 	}
+	b.mu.Unlock()
 	if err != nil {
-		if b.idleHit.Load() {
+		// A timer firing at the same instant as EOF must not turn a complete
+		// read into a timeout error (io.ReadAll compares err == io.EOF).
+		if err != io.EOF && b.idleHit.Load() {
 			// Distinguish the idle timeout from a caller-side context cancel.
 			err = &VolumeStreamIdleTimeoutError{Idle: b.idle, Err: err}
 		}
@@ -747,9 +777,11 @@ func (b *idleTimeoutReadCloser) Read(p []byte) (int, error) {
 }
 
 func (b *idleTimeoutReadCloser) Close() error {
+	b.mu.Lock()
 	if b.timer != nil {
 		b.timer.Stop()
 	}
+	b.mu.Unlock()
 	b.cancel()
 	return b.ReadCloser.Close()
 }

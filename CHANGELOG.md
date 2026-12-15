@@ -56,21 +56,28 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   Agents.
   - `VolumeApi` — control plane: `Create`, `Connect`, `GetInfo`, `List`,
     `Destroy`. Every method accepts per-call `ConnectionConfigOption`s.
-    `Connect` uses the Agents-specific `POST /volumes/connect` route (the
-    official API has no such route) and returns a `*Volume`;
-    `GetInfo` returns the raw `*VolumeAndToken`. Both, like `Destroy`,
-    resolve a volume by its `volumeID` (not by name).
+    `Connect` returns a `*Volume` and `GetInfo` the raw `*VolumeAndToken`;
+    both resolve the volume through `GET /volumes/{volumeID}`, like
+    `Destroy`, by its `volumeID` (not by name).
   - `Volume` content operations: `GetInfo`, `Exists`, `List`, `MakeDir`,
     `UpdateMetadata`, `Remove`, `ReadFile`, `ReadFileStream`, `WriteFile`,
     `WriteFileStream`. `VolumeApi.List` returns `[]VolumeInfo` and yields an
-    empty slice when the server reports no volumes.
-  - Errors: `VolumeError` (with `StatusCode` and `Message`; 401/429/503
-    map to the shared `AuthenticationError`/`RateLimitError`/
-    `ServiceBusyError`), `VolumeNotFoundError`, `VolumePathNotFoundError`.
+    empty slice when the response body is `null` or empty.
+  - Errors: `VolumeError` (with `StatusCode` and `Message`),
+    `VolumeNotFoundError`, `VolumePathNotFoundError`; 401/429/503 map to the
+    new `AuthenticationError`/`RateLimitError`/`ServiceBusyError`, which this
+    change introduces for the volume surface (the sandbox paths keep their
+    existing `fmt.Errorf` errors).
   - Storage options for `Create`: `WithVolumeStorageClass`,
     `WithVolumeAccessMode`, `WithVolumeSize`, `WithVolumeWaitSuccessSeconds`,
     sent as the Agents `x-e2b-kruise-volume-*` headers; unset options are
-    omitted so the server defaults apply.
+    omitted. The server fills an omitted size or access mode only from the
+    StorageClass annotations `e2b.agents.kruise.io/default-volume-size` and
+    `e2b.agents.kruise.io/default-volume-access-mode`, and the access mode is
+    required: a `Create` without either the header or the annotation fails
+    with 400. Only `Immediate`-binding StorageClasses are supported.
+  - `WithVolumeAPIURL` and the `E2B_VOLUME_API_URL` environment variable set
+    the base URL of the volume content API explicitly.
   - Two runnable examples: `examples/volume-example` (create → mount into
     a sandbox → read/write → reconnect by ID → destroy) and
     `examples/volume-subpath-example` (the same volume mounted three times
@@ -201,6 +208,10 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
 
 ### Fixed
 
+- Go: `e2b.Create` no longer double-prefixes a failed sandbox creation.
+  `CreateSandbox` already wraps the error with `"failed to create sandbox: "`, so the former additional prefix produced the doubled
+  `"failed to create sandbox: failed to create sandbox: ..."` seen by
+  callers. Callers matching on the error string see a single prefix now.
 - Go: `Commands.Start` and `Commands.ConnectToProcess` now run on the
   streaming client (see `Commands.StreamRPC` in Added). Previously both
   used the single-request client, whose overall HTTP timeout cut any long-running

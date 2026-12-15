@@ -103,11 +103,12 @@ func main() {
 	fmt.Printf("Created volume: id=%s, name=%s, domain=%q\n", vol.VolumeID, vol.Name, vol.Domain)
 
 	// VolumeApi.GetInfo returns the VolumeAndToken (id + name + token + domain)
-	// that VolumeApi.Connect uses under the hood.
+	// that VolumeApi.Connect resolves through the same GET /volumes/{id} call.
 	if info, err := volApi.GetInfo(ctx, vol.VolumeID); err != nil {
 		fmt.Printf("Error getting volume info: %v\n", err)
 	} else {
-		fmt.Printf("GetInfo: id=%s, name=%s, token=%q, domain=%q\n", info.VolumeID, info.Name, info.Token, info.Domain)
+		// The token is a credential: print only whether it is present.
+		fmt.Printf("GetInfo: id=%s, name=%s, token-present=%t, domain=%q\n", info.VolumeID, info.Name, info.Token != "", info.Domain)
 	}
 
 	// A Volume can be rebuilt locally from persisted id/name/token/domain
@@ -119,25 +120,30 @@ func main() {
 		fmt.Printf("Locally built volume: id=%s, data/ exists=%v\n", local.VolumeID, exists)
 	}
 
-	// A second volume, mounted next to the first one, shows that each mount
-	// is isolated to its own volume.
-	fmt.Printf("\n--- Creating second volume: %s-b ---\n", volumeName)
-	volB, err := volApi.Create(ctx, volumeName+"-b")
-	if err != nil {
-		log.Fatalf("Failed to create second volume: %v", err)
-	}
-	fmt.Printf("Created volume: id=%s, name=%s\n", volB.VolumeID, volB.Name)
-
+	// Register the cleanup before anything else can fail, so the first
+	// volume is destroyed even when the second Create fails.
+	var volB *sandbox.Volume
 	if !*keep {
-		// Ensure cleanup on exit.
 		defer func() {
 			fmt.Println("\n--- Cleaning up ---")
 			for _, v := range []*sandbox.Volume{vol, volB} {
+				if v == nil {
+					continue
+				}
 				destroyed, err := volApi.Destroy(ctx, v.VolumeID)
 				fmt.Printf("Volume %s destroyed: %v (err: %v)\n", v.VolumeID, destroyed, err)
 			}
 		}()
 	}
+
+	// A second volume, mounted next to the first one, shows that each mount
+	// is isolated to its own volume.
+	fmt.Printf("\n--- Creating second volume: %s-b ---\n", volumeName)
+	volB, err = volApi.Create(ctx, volumeName+"-b")
+	if err != nil {
+		log.Fatalf("Failed to create second volume: %v", err)
+	}
+	fmt.Printf("Created volume: id=%s, name=%s\n", volB.VolumeID, volB.Name)
 
 	// ========== 3. Volume content operations (no sandbox needed) ==========
 	fmt.Println("\n--- Volume Content Operations ---")
@@ -205,8 +211,8 @@ func main() {
 
 	// ========== 5. Reconnect by ID ==========
 	fmt.Println("\n--- Reconnecting to the volume by ID ---")
-	// Connect resolves the volume on the control plane (the Agents
-	// POST /volumes/connect route); the content check needs the content API.
+	// Connect resolves the volume on the control plane (GET /volumes/{id});
+	// the content check needs the content API.
 	reconnected, err := volApi.Connect(ctx, vol.VolumeID)
 	if err != nil {
 		fmt.Printf("Error reconnecting: %v\n", err)
@@ -357,17 +363,25 @@ func demonstrateContentOperations(ctx context.Context, vol *sandbox.Volume) bool
 	if rc, err := vol.ReadFileStream(ctx, "data/stream.txt", &sandbox.VolumeReadOpts{StreamIdleTimeout: &idle}); err != nil {
 		fmt.Printf("    Error: %v\n", err)
 	} else {
-		data, _ := io.ReadAll(rc)
+		data, readErr := io.ReadAll(rc)
 		rc.Close()
-		fmt.Printf("    ReadFileStream: %q\n", strings.TrimSpace(string(data)))
+		if readErr != nil {
+			fmt.Printf("    Read error: %v\n", readErr)
+		} else {
+			fmt.Printf("    ReadFileStream: %q\n", strings.TrimSpace(string(data)))
+		}
 	}
 	// Without options the idle timeout defaults to the 1-hour file timeout.
 	if rc, err := vol.ReadFileStream(ctx, "data/stream.txt", nil); err != nil {
 		fmt.Printf("    Error: %v\n", err)
 	} else {
-		data, _ := io.ReadAll(rc)
+		data, readErr := io.ReadAll(rc)
 		rc.Close()
-		fmt.Printf("    ReadFileStream (no opts): %q\n", strings.TrimSpace(string(data)))
+		if readErr != nil {
+			fmt.Printf("    Read error: %v\n", readErr)
+		} else {
+			fmt.Printf("    ReadFileStream (no opts): %q\n", strings.TrimSpace(string(data)))
+		}
 	}
 
 	// 8. Update metadata: mode first, then uid/gid (chown may be rejected by
@@ -459,7 +473,9 @@ func listTemplates(ctx context.Context, cfg *sandbox.ConnectionConfig) []string 
 		return nil
 	}
 	req.Header.Set("X-API-Key", cfg.APIKey)
-	resp, err := http.DefaultClient.Do(req)
+	// http.DefaultClient has no timeout; bound the listing so an unresponsive
+	// endpoint cannot hang the example.
+	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
 		fmt.Printf("    Error listing templates: %v\n", err)
 		return nil
