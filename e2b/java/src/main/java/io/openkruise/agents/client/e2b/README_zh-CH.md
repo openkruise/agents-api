@@ -518,12 +518,12 @@ Execution result=sandbox.codeInterpreter.runCode("print('Hello from Python!')");
 | `.protocol(Protocol)`           | 路由协议，默认 `Protocol.NATIVE`                 |
 | `.apiURL(String)`               | **最高优先级**：直接覆盖 API base URL               |
 | `.sandboxBaseURL(String)`       | **最高优先级**：直接覆盖 sandbox envd base URL      |
-| `.requestTimeoutMs(long)`       | 单次请求（list/kill/sendInput）的超时（毫秒）；同时限制 Start/ConnectToProcess 等待命令启动的时长。0 = 禁用；默认 60000 |
+| `.requestTimeoutMs(long)`       | 单次请求（list/kill/sendInput）的超时（毫秒）；同时限制 Start/ConnectToProcess 等待命令启动的时长。0 = 禁用；默认 60000。`VolumeApi.create` 只对正值追加服务端等待 PVC 的时间，见 [VolumeApi](#八卷管理volumeapi) |
 | `.port(int)`                    | envd 端口，默认 49983                          |
 | `.codeInterpreterPort(int)`     | 代码解释器端口，默认 49999                          |
 | `.debug(boolean)`               | 调试模式，kill/setTimeout 跳过实际调用               |
-| `.headers(Map<String, String>)` | 自定义请求头                                    |
-| `.addHeader(String, String)`    | 添加单个自定义请求头                                |
+| `.headers(Map<String, String>)` | 自定义请求头，随所有请求发送（sandbox 控制面、volume 控制面、envd 运行时）。按次传头见 [VolumeApi](#八卷管理volumeapi) |
+| `.addHeader(String, String)`    | 添加单个自定义请求头，随所有请求发送，同 `.headers(...)`                |
 | `.httpClient(OkHttpClient)`     | 自定义 OkHttpClient，用于所有 HTTP 请求（代理、SSL、超时等） |
 
 ### 优先级
@@ -591,3 +591,103 @@ RuntimeConfig config=new RuntimeConfig.Builder()
 ```
 
 详见 Runtime 层文档：[README](../runtime/README.md) | [中文文档](../runtime/README_zh-CH.md)
+
+---
+
+## 八、卷管理（VolumeApi）
+
+`VolumeApi` 在控制面管理卷：创建、连接、查询、列出、销毁。官方 E2B SDK 的卷内容操作（读、写、列文件）不在本客户端内：Agents 服务端没有卷内容 API。请在挂载了卷的 sandbox 内读写卷文件。
+
+### 方法一览
+
+| 方法                                      | 说明                                                          |
+|-------------------------------------------|---------------------------------------------------------------|
+| `create(String name)`                     | 不带存储头创建卷，存储选项由服务端默认值填充                        |
+| `create(String name, Map<String, String> headers)` | 按次传头创建卷，例如下面的存储头                                 |
+| `connect(String volumeID)`                | 返回已有卷的句柄，卷不存在时抛 `VolumeNotFoundException`            |
+| `getInfo(String volumeID)`                | 返回卷的描述和认证 token（`VolumeAndToken`）                      |
+| `list()`                                  | 列出所有卷，空响应返回空列表                                     |
+| `destroy(String volumeID)`                | 删除卷，卷不存在时返回 `false`                                   |
+
+卷只能按 ID 查询（`Volume.getVolumeID()`），不能按名称。
+
+### 示例
+
+```java
+ConnectionConfig config = new ConnectionConfig.Builder()
+    .apiKey(System.getenv("E2B_API_KEY"))
+    .domain(System.getenv("E2B_DOMAIN"))
+    .build();
+
+VolumeApi volumeApi = new VolumeApi(config);
+SandboxApi sandboxApi = new SandboxApi(config);
+
+// Agents 服务端的存储选项，以原始请求头传入（均可省略）
+Map<String, String> headers = new HashMap<>();
+headers.put("x-e2b-kruise-volume-storage-class", "nas");
+headers.put("x-e2b-kruise-volume-access-mode", "ReadWriteMany");
+headers.put("x-e2b-kruise-volume-size", "10Gi");
+headers.put("x-e2b-kruise-volume-wait-success-seconds", "30");
+// 名称带本次运行唯一的 UUID：服务端会直接返回已有的同名卷，
+// 否则结尾的 destroy 会把它删掉
+Volume volume = volumeApi.create("my-volume-" + UUID.randomUUID(), headers);
+
+try {
+    for (VolumeInfo item : volumeApi.list()) {
+        System.out.println(item.getVolumeID() + " " + item.getName());
+    }
+    Volume reconnected = volumeApi.connect(volume.getVolumeID());
+
+    // 挂载到 sandbox
+    NewSandbox body = new NewSandbox().templateID("my-template");
+    body.addVolumeMountsItem(new SandboxVolumeMount().name(volume.getName()).path("/mnt/my-data"));
+    Sandbox sandbox = sandboxApi.create(body);
+    try {
+        // 通过 sandbox 读写卷
+        sandbox.commands.run("ls -la /mnt/my-data");
+    } finally {
+        // 先终止 sandbox 并关闭本地句柄，再销毁卷
+        sandboxApi.kill(sandbox.getSandboxID());
+        sandbox.close();
+    }
+} finally {
+    volumeApi.destroy(volume.getVolumeID());
+}
+```
+
+挂载需要支持 CSI 的模板；官方默认模板名（`code-interpreter`）在给定的 Agents 集群上可能不存在，请从 `GET /templates` 中选择。
+
+完整示例，对应 Go 的 `examples/volume-example` 和 `examples/volume-subpath-example`：
+[SandboxVolumeExample.java](../examples/SandboxVolumeExample.java)（列出 → 错误映射 → 创建 → 把两个卷挂进同一个 sandbox 并验证隔离 → 按 ID 重连 → 销毁）和
+[SandboxVolumeSubPathExample.java](../examples/SandboxVolumeSubPathExample.java)（同一个卷通过不同 subPath 挂载三次）。未设置 `E2B_TEMPLATE` 时，两者优先选择 ID 含 `-csi-` 的模板，否则取第一个：这只是命名约定，并不验证 CSI 能力，请把 `E2B_TEMPLATE` 设为已确认支持 CSI 的模板。存储请求头从
+`E2B_VOLUME_STORAGE_CLASS`、`E2B_VOLUME_ACCESS_MODE`、`E2B_VOLUME_SIZE`、`E2B_VOLUME_WAIT_SUCCESS_SECONDS` 读取；设置
+`E2B_VOLUME_KEEP` 可保留创建的资源，设置 `E2B_VOLUME_CHECK_AUTH`（仅卷示例）可在开启了 API key 认证的集群上额外验证 401 映射。
+
+### 存储请求头
+
+| 请求头                                           | 取值                                                                                      |
+|--------------------------------------------------|-------------------------------------------------------------------------------------------|
+| `x-e2b-kruise-volume-storage-class`              | 使用的 StorageClass；留空则解析 Agents 标记的默认类（不是 Kubernetes 默认类）                    |
+| `x-e2b-kruise-volume-access-mode`                | `ReadWriteOnce`、`ReadOnlyMany`、`ReadWriteMany`、`ReadWriteOncePod`                        |
+| `x-e2b-kruise-volume-size`                       | PVC 容量，Kubernetes quantity 格式，如 `"10Gi"`                                           |
+| `x-e2b-kruise-volume-wait-success-seconds`       | 等待 PVC 绑定的秒数；0、负数或空值使用服务端默认的 60 秒。正的 `requestTimeoutMs` 会加上服务端实际采用的等待时间（默认 60 秒），`create` 不会在服务端返回前放弃；该值是整次调用预算的一部分，不是上限。`requestTimeoutMs(0)` 时 `create` 不设客户端超时 |
+
+省略容量或访问模式时，服务端只从 StorageClass 的注解 `e2b.agents.kruise.io/default-volume-size` 和
+`e2b.agents.kruise.io/default-volume-access-mode` 补充；访问模式是必需的，没有注解又未传时会以 400 失败。卷功能需要 Agents 服务端以
+`--e2b-enable-volume-api` 启动，并且只支持 `Immediate` 绑定模式的 StorageClass（`WaitForFirstConsumer` 会被拒绝）。
+
+### 请求头
+
+`create` 的按次请求头会覆盖同名（不区分大小写）的已配置请求头，且只随该次调用发送。提供了自定义 `httpClient` 时按原样使用，其自身的超时和重定向策略对卷请求生效。SDK 自建的客户端不跟随重定向，因为 OkHttp 会把 `X-API-Key` 带到重定向目标。`requestTimeoutMs` 超过约 24.8 天（`create` 还要加上 PVC 等待）时超出 OkHttp 接受的超时上限，按该上限封顶，预算仍然有限。
+
+### 异常
+
+所有卷相关异常都继承 `ApiException`：
+
+| 异常                              | 触发条件                                                          |
+|-----------------------------------|-------------------------------------------------------------------|
+| `VolumeException`                 | 其他非 2xx 响应；消息为 `"<status>: <message>"`，`getStatusCode()` 返回状态码  |
+| `VolumeNotFoundException`         | `connect` 和 `getInfo` 收到 404；`destroy` 遇到 404 时返回 `false`    |
+| `VolumeAuthenticationException`   | 401                                                               |
+| `VolumeRateLimitException`        | 429                                                               |
+| `VolumeServiceBusyException`      | 503                                                               |

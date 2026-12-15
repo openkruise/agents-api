@@ -54,6 +54,8 @@ try (sandbox) {
 - [Run as User](src/main/java/io/openkruise/agents/client/examples/SandboxRunAsUserExample.java)
 - [Files](src/main/java/io/openkruise/agents/client/examples/SandboxFilesExample.java)
 - [Code Interpreter](src/main/java/io/openkruise/agents/client/examples/SandboxCodeInterpreterExample.java)
+- [Volume Management](src/main/java/io/openkruise/agents/client/examples/SandboxVolumeExample.java)
+- [Volume subPath Mounts](src/main/java/io/openkruise/agents/client/examples/SandboxVolumeSubPathExample.java)
 
 ## Environment Variables
 

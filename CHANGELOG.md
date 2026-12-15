@@ -108,6 +108,28 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   non-zero exit codes throw with the result attached, the wait for a
   command to start is bounded for both Start and Connect, and
   `disconnect()` never issues a kill.
+- Java: the volume control plane (`e2b/java`, `VolumeApi` with `Volume`,
+  `VolumeInfo`, `VolumeAndToken` and the `VolumeException` hierarchy), the
+  counterpart of the Go `VolumeApi`: `create`, `connect`, `getInfo`, `list`
+  and `destroy` on `/volumes`, looked up by volume ID. The Agents storage
+  options are passed to `create(String, Map<String, String>)` as the raw
+  `x-e2b-kruise-volume-*` headers; they replace configured headers of the
+  same name, compared case-insensitively, and are sent with that call only.
+  A positive `requestTimeoutMs` of `create` is extended by the PVC wait the
+  server applies (its default of 60s when
+  `x-e2b-kruise-volume-wait-success-seconds` is omitted, empty or not
+  positive); a zero one keeps `create` without a timeout. A 404 on
+  `connect`/`getInfo` throws `VolumeNotFoundException` and `destroy` returns
+  `false` instead; 401, 429 and 503 map to `VolumeAuthenticationException`,
+  `VolumeRateLimitException` and `VolumeServiceBusyException`. Two examples
+  in `io.openkruise.agents.client.examples`, `SandboxVolumeExample` (list →
+  error mapping → create → mount two volumes into one sandbox and check
+  their isolation → reconnect by ID → destroy) and
+  `SandboxVolumeSubPathExample` (the same volume mounted three times through
+  different subPaths), the counterparts of the Go `examples/volume-example`
+  and `examples/volume-subpath-example`; the storage headers come from the
+  `E2B_VOLUME_*` environment variables. The volume
+  content operations of the official SDK are not included, as on the Go side.
 - Go: `Commands.StreamRPC` field and `NewCommandsWithStreaming` constructor
   — the entry points for the streaming-client split behind the
   Start/ConnectToProcess migration (see Fixed). `Commands` now carries a
