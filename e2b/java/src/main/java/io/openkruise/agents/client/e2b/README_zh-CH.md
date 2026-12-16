@@ -682,12 +682,14 @@ try {
 
 ### 异常
 
-所有卷相关异常都继承 `ApiException`：
+所有卷相关异常都继承 `ApiException`，错误映射与官方 Python SDK（`e2b` 2.68.0）一致：
 
 | 异常                              | 触发条件                                                          |
 |-----------------------------------|-------------------------------------------------------------------|
-| `VolumeException`                 | 其他非 2xx 响应；消息为 `"<status>: <message>"`，`getStatusCode()` 返回状态码  |
-| `VolumeNotFoundException`         | `connect` 和 `getInfo` 收到 404；`destroy` 遇到 404 时返回 `false`    |
+| `VolumeException`                 | 其他非 2xx 响应；消息为 `"<status>: <message|响应体>"`，`getStatusCode()` 返回状态码 |
+| `VolumeNotFoundException`         | `connect` 和 `getInfo` 收到 404，消息为 `"Volume <id> not found"`；`destroy` 遇到 404 时返回 `false` |
 | `VolumeAuthenticationException`   | 401                                                               |
 | `VolumeRateLimitException`        | 429                                                               |
 | `VolumeServiceBusyException`      | 503                                                               |
+
+`VolumeException` 的消息在响应体是带 `message` 成员的 JSON 时取该成员（null 以外的任意值），否则取原始响应体，因此空响应体得到 `"<status>: "`（`e2b` 2.68.0 在这一分支把响应体按字节处理，会输出 `b'not json'` 这样的 Python 字节字面量，本 SDK 有意不复刻）。401、429 和 503 的消息为 `"401: Unauthorized, please check your credentials."`、`"429: Rate limit exceeded, please try again later."` 和 `"503: Service temporarily unavailable, please retry."`，仅当 message 为真值时追加 `" - <message>"`。

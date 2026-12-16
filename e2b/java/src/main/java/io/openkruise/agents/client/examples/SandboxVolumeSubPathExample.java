@@ -211,7 +211,9 @@ public class SandboxVolumeSubPathExample {
      *  the way the server derives it: E2B_VOLUME_WAIT_SUCCESS_SECONDS as a
      *  64-bit integer of seconds times a second, a positive result as given,
      *  anything else (unset, empty, not positive) the server default of 60s. A
-     *  value the server rejects with 400 is not waited for. */
+     *  value the server rejects with 400 is not waited for. The counterpart
+     *  of VolumeApi.waitNanos, which covers the client the SDK builds: the two
+     *  derivations stay in sync. */
     private static long pvcWaitMillis() {
         String value = System.getenv("E2B_VOLUME_WAIT_SUCCESS_SECONDS");
         String trimmed = value == null ? "" : value.trim();

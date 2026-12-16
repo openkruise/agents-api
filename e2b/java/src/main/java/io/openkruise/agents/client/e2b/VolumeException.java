@@ -7,9 +7,9 @@ import java.util.Map;
 
 /**
  * A failed volume control-plane request (Go: VolumeError). The message is
- * "<status>: <message>", where the message is the one from the response body
- * when it carries one. The volume exceptions of the 401, 429 and 503 statuses
- * and the not-found case have their own subclasses.
+ * "<status>: <message|body>", the message being the one from the response body
+ * when it carries one. The 401, 429 and 503 statuses and the not-found case
+ * have their own subclasses.
  */
 public class VolumeException extends ApiException {
 

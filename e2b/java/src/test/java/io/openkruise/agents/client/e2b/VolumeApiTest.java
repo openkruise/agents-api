@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -453,6 +454,7 @@ public class VolumeApiTest {
     // Errors
     // ------------------------------------------------------------------
 
+    /** The mapping of the official Python SDK (handle_api_exception, e2b 2.68.0). */
     @Test
     public void testErrorMapping() throws Exception {
         VolumeApi api = new VolumeApi(config(5000));
@@ -461,48 +463,80 @@ public class VolumeApiTest {
             api.list();
             fail("expected VolumeAuthenticationException");
         } catch (VolumeAuthenticationException e) {
-            assertEquals("Unauthorized, please check your credentials. - bad key", plainMessage(e));
+            assertEquals("401: Unauthorized, please check your credentials. - bad key", plainMessage(e));
             assertEquals(401, e.getStatusCode());
+        }
+        // An absent, null or falsy message leaves the fixed text alone.
+        for (String body : new String[] {"", "{\"message\":null}", "{\"message\":\"\"}"}) {
+            handler = recording(Reply.json(401, body));
+            try {
+                api.list();
+                fail("expected VolumeAuthenticationException");
+            } catch (VolumeAuthenticationException e) {
+                assertEquals("401: Unauthorized, please check your credentials.", plainMessage(e));
+            }
         }
         handler = recording(Reply.json(429, "{\"message\":\"slow down\"}"));
         try {
             api.list();
             fail("expected VolumeRateLimitException");
         } catch (VolumeRateLimitException e) {
-            assertEquals("Rate limit exceeded, please try again later - slow down", plainMessage(e));
+            assertEquals("429: Rate limit exceeded, please try again later. - slow down", plainMessage(e));
         }
+        handler = recording(Reply.json(429, ""));
+        try {
+            api.list();
+            fail("expected VolumeRateLimitException");
+        } catch (VolumeRateLimitException e) {
+            assertEquals("429: Rate limit exceeded, please try again later.", plainMessage(e));
+        }
+        // Without a message the raw body is used, with no status text fallback.
+        Map<String, String> plain = new LinkedHashMap<>();
+        plain.put("{\"message\":\"boom\"}", "400: boom");
+        plain.put("", "400: ");
+        plain.put("{\"message\":null}", "400: {\"message\":null}");
+        plain.put("plain text", "400: plain text");
+        // A present message is rendered whatever its value.
+        plain.put("{\"message\":\"\"}", "400: ");
+        plain.put("{\"message\":42}", "400: 42");
+        plain.put("{\"message\":true}", "400: True");
+        plain.put("{\"message\":{\"a\":1}}", "400: {\"a\":1}");
+        // Unlike the Go client, Gson keeps the key order.
+        plain.put("{\"message\":{\"b\":\"<\",\"a\":1}}", "400: {\"b\":\"<\",\"a\":1}");
+        plain.put("{\"message\":[1,2]}", "400: [1,2]");
+        for (Map.Entry<String, String> entry : plain.entrySet()) {
+            handler = recording(Reply.json(400, entry.getKey()));
+            try {
+                api.list();
+                fail("expected VolumeException for " + entry.getKey());
+            } catch (VolumeException e) {
+                assertEquals(entry.getKey(), entry.getValue(), plainMessage(e));
+                assertEquals(400, e.getStatusCode());
+                assertEquals(entry.getKey(), e.getResponseBody());
+            }
+        }
+        // 503 maps to a dedicated type, with a fixed text like 401 and 429.
         handler = recording(Reply.json(503, "{\"message\":\"busy\"}"));
         try {
             api.list();
             fail("expected VolumeServiceBusyException");
         } catch (VolumeServiceBusyException e) {
-            assertEquals("Service temporarily unavailable, please retry - busy", plainMessage(e));
+            assertEquals("503: Service temporarily unavailable, please retry. - busy", plainMessage(e));
+            assertEquals(503, e.getStatusCode());
         }
-        handler = recording(Reply.json(400, "{\"message\":\"boom\"}"));
+        handler = recording(Reply.json(503, ""));
         try {
             api.list();
-            fail("expected VolumeException");
-        } catch (VolumeException e) {
-            assertEquals("400: boom", plainMessage(e));
-            assertEquals(400, e.getStatusCode());
-            assertEquals("{\"message\":\"boom\"}", e.getResponseBody());
+            fail("expected VolumeServiceBusyException");
+        } catch (VolumeServiceBusyException e) {
+            assertEquals("503: Service temporarily unavailable, please retry.", plainMessage(e));
         }
-        // Without a message field the body is used, without a body the status text.
-        handler = recording(Reply.json(409, "plain text"));
+        handler = recording(Reply.json(503, "{\"message\":null}"));
         try {
             api.list();
-            fail("expected VolumeException");
-        } catch (VolumeException e) {
-            assertEquals("409: plain text", plainMessage(e));
-        }
-        handler = recording(Reply.json(500, ""));
-        try {
-            api.list();
-            fail("expected VolumeException");
-        } catch (VolumeException e) {
-            String message = plainMessage(e);
-            assertTrue(message, message.startsWith("500: "));
-            assertFalse(message.equals("500: "));
+            fail("expected VolumeServiceBusyException");
+        } catch (VolumeServiceBusyException e) {
+            assertEquals("503: Service temporarily unavailable, please retry.", plainMessage(e));
         }
     }
 
@@ -514,6 +548,7 @@ public class VolumeApiTest {
             api.getInfo("vol-1");
             fail("expected VolumeNotFoundException");
         } catch (VolumeNotFoundException e) {
+            assertEquals("Volume vol-1 not found", plainMessage(e));
             assertEquals("vol-1", e.getVolumeID());
             assertEquals(404, e.getStatusCode());
         }
@@ -525,6 +560,25 @@ public class VolumeApiTest {
         }
         // Official: destroy resolves to false for a missing volume.
         assertFalse(api.destroy("vol-1"));
+        // Only the routes addressed by a volume ID report a 404 as not found.
+        try {
+            api.create("v");
+            fail("expected VolumeException");
+        } catch (VolumeException e) {
+            assertFalse("create must not report a 404 as not found",
+                e instanceof VolumeNotFoundException);
+            assertEquals(404, e.getStatusCode());
+            assertEquals("404: no such volume", plainMessage(e));
+        }
+        try {
+            api.list();
+            fail("expected VolumeException");
+        } catch (VolumeException e) {
+            assertFalse("list must not report a 404 as not found",
+                e instanceof VolumeNotFoundException);
+            assertEquals(404, e.getStatusCode());
+            assertEquals("404: no such volume", plainMessage(e));
+        }
     }
 
     @Test

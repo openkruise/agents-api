@@ -13,7 +13,7 @@ public class VolumeNotFoundException extends VolumeException {
 
     public VolumeNotFoundException(String volumeID, String responseBody,
         Map<String, List<String>> responseHeaders) {
-        super("404: Volume " + volumeID + " not found", 404, responseBody, responseHeaders);
+        super("Volume " + volumeID + " not found", 404, responseBody, responseHeaders);
         this.volumeID = volumeID;
     }
 

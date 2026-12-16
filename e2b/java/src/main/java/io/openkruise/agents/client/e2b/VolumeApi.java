@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import com.google.gson.JsonSyntaxException;
 import com.google.gson.reflect.TypeToken;
 import io.openkruise.agents.client.e2b.api.invoker.ApiException;
@@ -254,47 +255,92 @@ public class VolumeApi {
         }
     }
 
-    /** Converts a non-2xx response into the exception mapping (Go: volumeHTTPError). */
+    /**
+     * Converts a non-2xx response into the error mapping of the official Python
+     * SDK (handle_api_exception, e2b 2.68.0; Go: volumeHTTPError): 401, 429 and
+     * 503 map to the dedicated exceptions with a fixed text prefixed by the
+     * status, everything else to VolumeException as
+     * "<status>: <message|body>".
+     */
     private static ApiException httpError(Response response, int status, Map<String, List<String>> headers) {
         String body = bodyOrEmpty(response);
-        String content = body;
-        String message = messageOf(body);
-        if (message != null && !message.isEmpty()) {
-            content = message;
-        } else if (content.trim().isEmpty()) {
-            // Official: the status text only, without the code.
-            content = response.message();
-            if (content == null || content.isEmpty()) {
-                content = String.valueOf(status);
-            }
-        }
+        JsonElement message = messageOf(body);
+        String content = message == null ? body : render(message);
         switch (status) {
             case 401:
                 return new VolumeAuthenticationException(
-                    "Unauthorized, please check your credentials. - " + content, status, body, headers);
+                    withMessage("401: Unauthorized, please check your credentials.", message, content),
+                    status, body, headers);
             case 429:
                 return new VolumeRateLimitException(
-                    "Rate limit exceeded, please try again later - " + content, status, body, headers);
+                    withMessage("429: Rate limit exceeded, please try again later.", message, content),
+                    status, body, headers);
             case 503:
                 return new VolumeServiceBusyException(
-                    "Service temporarily unavailable, please retry - " + content, status, body, headers);
+                    withMessage("503: Service temporarily unavailable, please retry.", message, content),
+                    status, body, headers);
             default:
                 return new VolumeException(status + ": " + content, status, body, headers);
         }
     }
 
-    /** Returns the "message" field of a JSON object body, or null when there is none. */
-    private static String messageOf(String body) {
+    /** The fixed text, followed by " - " and the message when the message is truthy. */
+    private static String withMessage(String text, JsonElement message, String content) {
+        return message != null && truthy(message) ? text + " - " + content : text;
+    }
+
+    /**
+     * Returns the "message" member of a JSON object body, or null when it is
+     * absent or null or the body is not a JSON object, which makes the SDK use
+     * the raw body. The body is used as text: e2b 2.68.0 keeps it as bytes and
+     * renders a Python bytes literal there instead, such as b'not json', which
+     * is not replicated.
+     */
+    private static JsonElement messageOf(String body) {
         try {
             JsonObject object = JsonParser.parseString(body).getAsJsonObject();
             JsonElement message = object.get("message");
-            if (message != null && message.isJsonPrimitive()) {
-                return message.getAsString();
-            }
+            return message == null || message.isJsonNull() ? null : message;
         } catch (RuntimeException e) {
             // Not a JSON object: the body is used as it is.
         }
         return null;
+    }
+
+    /**
+     * The message the way a Python f-string renders it. Python prints its own
+     * repr of objects and arrays; they are rendered as JSON here, with the
+     * keys of an object in the order of the body (the Go client sorts them).
+     */
+    private static String render(JsonElement message) {
+        if (message.isJsonPrimitive()) {
+            JsonPrimitive primitive = message.getAsJsonPrimitive();
+            if (primitive.isBoolean()) {
+                return primitive.getAsBoolean() ? "True" : "False";
+            }
+            return primitive.getAsString();
+        }
+        return message.toString();
+    }
+
+    /** Whether Python's "if message" holds for the message. */
+    private static boolean truthy(JsonElement message) {
+        if (message.isJsonPrimitive()) {
+            JsonPrimitive primitive = message.getAsJsonPrimitive();
+            if (primitive.isBoolean()) {
+                return primitive.getAsBoolean();
+            }
+            if (primitive.isNumber()) {
+                try {
+                    return Double.parseDouble(primitive.getAsString()) != 0;
+                } catch (NumberFormatException e) {
+                    return true;
+                }
+            }
+            return !primitive.getAsString().isEmpty();
+        }
+        return message.isJsonArray() ? message.getAsJsonArray().size() > 0
+            : message.getAsJsonObject().size() > 0;
     }
 
     private static String bodyOf(Response response) throws IOException {
@@ -394,7 +440,8 @@ public class VolumeApi {
      * into a duration as seconds times a second, which wraps beyond the int64
      * range on the server as well. A non-positive result, like an omitted or
      * empty header, is the server default of 60s; a value the server rejects
-     * with 400 is not waited for.
+     * with 400 is not waited for. The volume examples derive the same wait in
+     * pvcWaitMillis for a custom client: the two derivations stay in sync.
      */
     static long waitNanos(Map<String, String> merged) {
         String value = merged.get(WAIT_SUCCESS_SECONDS_HEADER);

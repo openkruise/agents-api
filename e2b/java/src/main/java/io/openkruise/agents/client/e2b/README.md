@@ -707,12 +707,14 @@ so the budget stays finite.
 
 ### Errors
 
-Every volume error extends `ApiException`:
+Every volume error extends `ApiException`, with the error mapping of the official Python SDK (`e2b` 2.68.0):
 
 | Exception                        | When                              |
 |----------------------------------|-----------------------------------|
-| `VolumeException`                | Any other non-2xx response; message `"<status>: <message>"`, `getStatusCode()` returns the status |
-| `VolumeNotFoundException`        | 404 on `connect` and `getInfo`; `destroy` returns `false` instead |
+| `VolumeException`                | Any other non-2xx response; message `"<status>: <message|body>"`, `getStatusCode()` returns the status |
+| `VolumeNotFoundException`        | 404 on `connect` and `getInfo`, message `"Volume <id> not found"`; `destroy` returns `false` instead |
 | `VolumeAuthenticationException`  | 401                               |
 | `VolumeRateLimitException`       | 429                               |
 | `VolumeServiceBusyException`     | 503                               |
+
+The message of a `VolumeException` takes the body's `message` member when the JSON body carries one (whatever its value other than null) and the raw body otherwise, so an empty body gives `"<status>: "` (`e2b` 2.68.0 keeps that fallback body as bytes and renders a Python bytes literal such as `b'not json'`, which is not replicated). The 401, 429 and 503 messages are `"401: Unauthorized, please check your credentials."`, `"429: Rate limit exceeded, please try again later."` and `"503: Service temporarily unavailable, please retry."`, followed by `" - <message>"` only when the message is truthy.

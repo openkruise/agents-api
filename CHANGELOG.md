@@ -47,11 +47,25 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   constructing handles directly; the supported path —
   `Commands.Start` / `Commands.ConnectToProcess` — is unaffected, and
   `NewCommandHandleFromConnect` keeps its signature.
+- **Go — volume error messages changed** (`e2b/volume.go`). Relative to
+  `v0.7.0-alpha2`, the 401, 429 and 503 messages of the volume control plane
+  start with the status code and end with a period
+  (`"401: Unauthorized, please check your credentials."`,
+  `"429: Rate limit exceeded, please try again later."` and
+  `"503: Service temporarily unavailable, please retry."`), followed by
+  `" - <message>"` only when the body carries a truthy `message` instead
+  of always. The message of any other error is `"<status>: <message|body>"`
+  — the body's `message` member, or the raw body when it is absent or
+  null — so an empty body gives `"<status>: "` where it used to give the
+  status text (`"500: Internal Server Error"`). This follows the official
+  Python SDK (`e2b` 2.68.0); callers that match on these strings must match
+  the new formats.
 
 ### Added
 
 - Go: E2B Volume support in the `e2b` package (`e2b/volume.go`,
-  `e2b/errors.go`). The public shape follows the official E2B JS SDK;
+  `e2b/errors.go`). The public shape follows the official E2B Python SDK
+  (`e2b` 2.68.0);
   where the OpenKruise Agents control plane differs, the SDK follows
   Agents.
   - `VolumeApi` — control plane: `Create`, `Connect`, `GetInfo`, `List`,
@@ -68,10 +82,12 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
     `VolumeApi.List` returns `[]VolumeInfo` and yields an empty slice when
     the response body is `null` or empty (any 2xx status).
   - Errors: `VolumeError` (with `StatusCode` and `Message`) and
-    `VolumeNotFoundError`; 401/429/503 map to the new
-    `AuthenticationError`/`RateLimitError`/`ServiceBusyError`, which this
-    change introduces for the volume surface (the sandbox paths keep their
-    existing `fmt.Errorf` errors).
+    `VolumeNotFoundError`; 401 and 429 map to the new `AuthenticationError`
+    and `RateLimitError`, which this change introduces for the volume surface
+    (the sandbox paths keep their existing `fmt.Errorf` errors). The error
+    mapping and the message formats follow the official Python SDK
+    (`e2b` 2.68.0): 503 maps to `ServiceBusyError`, and a message is
+    `"<status>: <message|body>"`.
   - Storage options for `Create` are passed as the raw Agents
     `x-e2b-kruise-volume-*` headers through the new `WithHeaders`
     connection option (the Go counterpart of the official `headers`
@@ -121,7 +137,9 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   positive); a zero one keeps `create` without a timeout. A 404 on
   `connect`/`getInfo` throws `VolumeNotFoundException` and `destroy` returns
   `false` instead; 401, 429 and 503 map to `VolumeAuthenticationException`,
-  `VolumeRateLimitException` and `VolumeServiceBusyException`. Two examples
+  `VolumeRateLimitException` and `VolumeServiceBusyException`, every other
+  status to `VolumeException`, with the message formats of the official
+  Python SDK (`e2b` 2.68.0). Two examples
   in `io.openkruise.agents.client.examples`, `SandboxVolumeExample` (list →
   error mapping → create → mount two volumes into one sandbox and check
   their isolation → reconnect by ID → destroy) and
