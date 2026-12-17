@@ -246,7 +246,7 @@ func verify(ctx context.Context, sb *sandbox.Sandbox) int {
 	handle, err := commands.Start(ctx, sleepCmd, runtime.RunOpts{Timeout: 2 * time.Second})
 	if err != nil {
 		fmt.Printf("    FAIL: Start: %v\n", err)
-	} else if _, err := handle.Wait(nil, nil); err == nil {
+	} else if _, err := handle.Wait(); err == nil {
 		fmt.Println("    FAIL: expected Wait to fail at the 2s deadline")
 		handle.Disconnect()
 	} else if msg := err.Error(); strings.Contains(msg, "RunOpts.Timeout") {
@@ -333,7 +333,7 @@ func verify(ctx context.Context, sb *sandbox.Sandbox) int {
 	} else if cHandle, err := commands.ConnectToProcess(ctx, connProc.Pid(), runtime.ConnectOpts{Timeout: 2 * time.Second}); err != nil {
 		fmt.Printf("    FAIL: ConnectToProcess: %v\n", err)
 	} else {
-		_, werr := cHandle.Wait(nil, nil)
+		_, werr := cHandle.Wait()
 		cHandle.Disconnect()
 		if werr == nil {
 			fmt.Println("    FAIL: expected Wait to fail at the 2s deadline")

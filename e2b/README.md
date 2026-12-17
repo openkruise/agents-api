@@ -19,10 +19,11 @@ require github.com/openkruise/agents-api <tag>
 ```
 e2b/
 ├── api/                              #   OpenAPI-generated REST client (sandbox management)
-├── sandbox.go                        #   Sandbox struct: Create / Connect / Pause / Kill
-├── sandbox_api.go                    #   Low-level REST client (SandboxApi): List / GetInfo / Kill / ...
-├── volume.go                         #   VolumeApi (Create / Connect / List / Destroy) + Volume handle
-├── errors.go                         #   Typed errors: AuthenticationError / RateLimitError / VolumeError / ...
+├── sandbox.go                        #   Sandbox struct: Create / Connect / Pause / Kill / CreateSnapshot / ListSnapshots
+├── sandbox_api.go                   #   Low-level REST client (SandboxApi): List / GetInfo / Kill / Snapshots / ...
+├── template.go                      #   TemplateApi: List / GetInfo / Delete (templates and snapshots)
+├── volume.go                        #   VolumeApi (Create / Connect / List / Destroy) + Volume handle
+├── errors.go                        #   Typed errors: AuthenticationError / RateLimitError / VolumeError / ...
 └── config.go                         #   ConnectionConfig: Protocol / Scheme / Domain / API URL
 ```
 
@@ -145,7 +146,6 @@ func main() {
 		e2b.WithMetadata(map[string]string{"k": "v"}),
 		e2b.WithEnvVars(map[string]string{"FOO": "1"}),
 		e2b.WithAutoPause(true),
-		e2b.WithSecure(true),
 	)
 }
 ```
@@ -164,13 +164,17 @@ e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
 
 | Option                       | Description                                 |
 |------------------------------|---------------------------------------------|
-| `WithConfig(opts...)`        | Embed a set of `ConnectionConfigOption`     |
+| `WithConfig(opts...)`        | Embed a set of `ConnectionConfigOption`      |
 | `WithTimeout(seconds int32)` | Sandbox TTL, defaults to 300s               |
 | `WithMetadata(map)`          | Sandbox metadata                            |
 | `WithEnvVars(map)`           | Environment variables injected into sandbox |
 | `WithAutoPause(bool)`        | Enable auto-pause                           |
-| `WithSecure(bool)`           | Enable secure mode                          |
+| `WithAutoResume(*api.SandboxAutoResumeConfig)` | Auto-resume configuration        |
+| `WithAllowInternetAccess(bool)` | Whether the sandbox may access the internet |
+| `WithNetwork(*api.SandboxNetworkConfig)` | Network configuration (`allowPublicTraffic`, `allowOut`, `denyOut`, `maskRequestHost`) |
+| `WithMcp(map)`               | MCP configuration. Has no effect on Kruise Agents |
 | `WithVolumeMounts([]api.SandboxVolumeMount)` | Mount volumes into the sandbox, see [Volumes](#volumes-volumeapi--volume) |
+| `WithSecure(bool)`           | **Deprecated, no effect**: the field is used neither by Kruise Agents nor by the E2B API. Kept so that existing callers keep compiling |
 
 ### Sandbox Instance Methods
 
@@ -178,16 +182,21 @@ e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
 |----------------------------------------|------------------------------------------|
 | `SandboxID() string`                   | Returns the sandbox ID                   |
 | `TemplateID() string`                  | Returns the template ID                  |
+| `EnvdVersion() string`                 | Returns the envd version reported by the management API |
 | `GetInfo(ctx) (*SandboxInfo, error)`   | Get sandbox details                      |
 | `SetTimeout(ctx, timeout int32) error` | Update timeout                           |
 | `Pause(ctx) (string, error)`           | Pause the sandbox                        |
 | `Kill(ctx) (bool, error)`              | Destroy the sandbox                      |
+| `CreateSnapshot(ctx, opts...) (*SnapshotInfo, error)` | Create a snapshot of this sandbox (see Snapshots) |
+| `ListSnapshots(ctx, opts...) (*SnapshotListResult, error)` | List the snapshots created from this sandbox |
 | `Close(ctx) error`                     | Alias for `Kill`, convenient for `defer` |
 
-`Sandbox` exposes two sub-modules:
+`Sandbox` embeds `*runtime.Client` and exposes four sub-modules:
 
-- `sb.Commands` — Command execution (`*Commands`)
-- `sb.Files` — Filesystem operations (`*Filesystem`)
+- `sb.Commands` — Command execution (`*runtime.Commands`)
+- `sb.Pty` — PTY sessions (`*runtime.Pty`)
+- `sb.Files` — Filesystem operations (`*runtime.Filesystem`)
+- `sb.CodeInterpreter` — Code interpreter (`*runtime.CodeInterpreter`)
 
 ---
 
@@ -210,8 +219,11 @@ e2b.WithDomain("example.com"),
 | `Kill(ctx, sandboxID) (bool, error)`                                         | Destroy sandbox; returns `true` in Debug mode |
 | `SetTimeout(ctx, sandboxID, timeout int32) error`                            | Update timeout                                |
 | `CreateSandbox(ctx, opts CreateSandboxOpts) (*SandboxCreateResponse, error)` | Low-level create API                          |
-| `ConnectSandbox(ctx, sandboxID, timeout int32) (*client.Sandbox, error)`     | Low-level connect API                         |
+| `ConnectSandbox(ctx, sandboxID, timeout int32) (*api.Sandbox, error)`       | Low-level connect API                         |
 | `Pause(ctx, sandboxID) (string, error)`                                      | Pause sandbox                                 |
+| `CreateSnapshot(ctx, sandboxID, opts ...CreateSnapshotOpts) (*SnapshotInfo, error)` | Create a snapshot of a sandbox          |
+| `ListSnapshots(ctx, opts ...ListSnapshotsOpts) (*SnapshotListResult, error)` | List snapshots, with pagination         |
+| `DeleteSnapshot(ctx, snapshotID) (bool, error)`                               | Delete a snapshot; returns `false, nil` if not found |
 
 ### ListSandboxOpts
 
@@ -270,6 +282,68 @@ for {
 
 fmt.Printf("Total: %d sandboxes\n", len(allSandboxes))
 ```
+
+### Snapshots
+
+A snapshot is created from a running sandbox. Its ID is then passed to `e2b.Create` in place of a template ID to
+start a new sandbox from it — the counterpart of the official `sandbox.createSnapshot` / `SandboxApi.createSnapshot`.
+
+```go
+snap, err := sb.CreateSnapshot(ctx, e2b.CreateSnapshotOpts{Name: "my-snapshot"})
+
+// List the snapshots of a sandbox. On a Sandbox the list is always scoped to
+// that sandbox; on a SandboxApi it can be filtered, and paged.
+page, err := sb.ListSnapshots(ctx)
+page, err = api.ListSnapshots(ctx, e2b.ListSnapshotsOpts{SandboxID: sandboxID, Limit: 10, NextToken: page.NextToken})
+
+// Start a new sandbox from the snapshot
+restored, err := e2b.Create(ctx, snap.SnapshotID, e2b.WithConfig(configOpts...))
+
+// Delete it. Like in the official SDK (SandboxApi.deleteSnapshot), deletion is a SandboxApi operation.
+deleted, err := api.DeleteSnapshot(ctx, snap.SnapshotID)
+```
+
+```go
+type SnapshotInfo struct {
+SnapshotID string // Pass it to Create to start a sandbox from the snapshot
+Names      []string
+}
+
+type SnapshotListResult struct {
+Snapshots []SnapshotInfo
+NextToken string // Cursor of the next page, empty when there is none
+}
+```
+
+- Only the `Name` of the snapshot is accepted; the official `mode` option is not supported.
+- On Kruise Agents, deleting a snapshot that does not exist also succeeds, so `DeleteSnapshot` always returns
+  `true` there (the E2B cloud answers 404, which gives `false`).
+
+### Template API (TemplateApi)
+
+`TemplateApi` lists, reads and deletes templates. A snapshot is deleted through the same operation, which is what
+`SandboxApi.DeleteSnapshot` uses.
+
+```go
+templates := e2b.NewTemplateApi(e2b.NewConnectionConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")))
+
+list, err := templates.List(ctx)                        // every template of the team, in one call
+info, err := templates.GetInfo(ctx, "code-interpreter") // one template with its builds
+deleted, err := templates.Delete(ctx, "my-template")    // false, nil when it is not found
+```
+
+| Method                                              | Description                                                       |
+|-----------------------------------------------------|-------------------------------------------------------------------|
+| `List(ctx) ([]TemplateInfo, error)`                 | List the templates of the team. Not paginated                      |
+| `GetInfo(ctx, templateID) (*TemplateDetail, error)` | Get a template with its builds; 404 returns `not found`             |
+| `Delete(ctx, templateID) (bool, error)`              | Delete a template or a snapshot; returns `false, nil` if not found |
+
+`TemplateInfo` carries the template's resources, build status and usage counters (`TemplateID`, `Names`, `Public`,
+`BuildStatus`, `CpuCount`, `MemoryMB`, `DiskSizeMB`, `EnvdVersion`, `BuildCount`, `SpawnCount`, `CreatedAt`,
+`UpdatedAt`, `LastSpawnedAt`); `TemplateDetail` carries `TemplateID`, `Names`, `Public`, `SpawnCount`, the three
+timestamps and `Builds []TemplateBuild`.
+
+On Kruise Agents, deleting a template that does not exist also succeeds, so `Delete` always returns `true` there.
 
 ---
 
@@ -402,10 +476,13 @@ Operate in-container processes via `sb.Commands`. Uses the envd `Process` gRPC s
 | Method                                                      | Description                                                                 |
 |-------------------------------------------------------------|-----------------------------------------------------------------------------|
 | `Run(ctx, cmd, opts...) (*CommandResult, error)`            | **Foreground**: run and wait for completion, returns stdout/stderr/exitCode |
-| `Start(ctx, cmd, opts...) (*CommandHandle, error)`          | **Background**: returns a handle, caller decides when to `Wait`             |
+| `Start(ctx, cmd, opts...) (*CommandHandle, error)`          | **Background**: returns a handle; the output callbacks run without `Wait`  |
 | `List(ctx) ([]ProcessInfo, error)`                          | List all running processes                                                  |
 | `Kill(ctx, pid uint32) (bool, error)`                       | Send SIGKILL to PID; returns `false, nil` if not found                      |
-| `SendStdin(ctx, pid uint32, data string) error`             | Write data to a process's stdin                                             |
+| `SendSignal(ctx, pid uint32, signal process.Signal) (bool, error)` | Send a signal to PID (`process.Signal_SIGNAL_SIGTERM`, ...); returns `false, nil` if not found |
+| `SendStdin(ctx, pid uint32, data string) error`             | Write data to a process's stdin (one request per call)                     |
+| `CloseStdin(ctx, pid uint32) error`                         | Close the process's stdin, signalling EOF. Requires envd support (see Differences below) |
+| `StreamInput(ctx, pid uint32, opts ...StreamInputOpts) *CommandInputHandle` | Open an ordered input stream to a process's stdin and start feeding it |
 | `ConnectToProcess(ctx, pid uint32, opts ...ConnectOpts) (*CommandHandle, error)` | Reconnect to a running process, subscribe to output (per-call options) |
 
 ### `RunOpts` Fields
@@ -416,11 +493,12 @@ Envs       map[string]string // Process environment variables
 Cwd        string            // Working directory
 User       string            // Run as this user (must exist in the image, must not contain ':'); applies to Run/Start only; empty = default (root)
 Shell      string            // Shell program (default /bin/bash via `-l -c <cmd>`; set /bin/sh etc. when bash is unavailable)
-Stdin      bool // Allow writing via SendStdin
+Stdin      bool // Allow writing to stdin (SendStdin, StreamInput, CloseStdin)
+Tag        string // Label of the command; reported back by List (ProcessInfo.Tag). Empty leaves it untagged
 RequestTimeout time.Duration // Time limit for waiting the command to start; once the command starts it is disarmed and does not limit the rest of the run. Zero = client default (60s); Go has no disable value — to relax the wait set it large (Java: requestTimeoutMs(0) disables the wait)
 Timeout    time.Duration // Whole-stream time limit (start request to end event). Zero = no limit (the official E2B SDK defaults to 60s; set it explicitly if wanted). On timeout the stream fails; the process keeps running
-OnStdout   func (string) // Streaming stdout callback (foreground)
-OnStderr   func (string) // Streaming stderr callback (foreground)
+OnStdout   func (string) // stdout callback, invoked as each chunk arrives (Run and Start alike, without Wait)
+OnStderr   func (string) // stderr callback, invoked as each chunk arrives (Run and Start alike, without Wait)
 }
 ```
 
@@ -434,6 +512,8 @@ OnStderr   func (string) // Streaming stderr callback (foreground)
 type ConnectOpts struct {
 RequestTimeout time.Duration // Time limit for waiting the connect start event; disarmed once it arrives. Zero = client default (60s); Go has no disable value (Java: requestTimeoutMs(0) disables the wait)
 Timeout        time.Duration // Whole connect-stream time limit (connect request to end event). Zero = no limit. On timeout the stream fails; the process keeps running
+OnStdout       func (string) // stdout callback, invoked as each chunk arrives (output produced before the connect is not replayed)
+OnStderr       func (string) // stderr callback, invoked as each chunk arrives
 }
 
 // Pass as optional trailing arguments: sb.Commands.ConnectToProcess(ctx, pid, runtime.ConnectOpts{Timeout: 30 * time.Second})
@@ -446,9 +526,15 @@ Returned by `Start` / `ConnectToProcess` for interaction or waiting:
 | Method                                             | Description                                                  |
 |----------------------------------------------------|--------------------------------------------------------------|
 | `Pid() uint32`                                     | Returns the process PID                                      |
-| `Wait(onStdout, onStderr) (*CommandResult, error)` | Block until exit; non-zero exit includes `*CommandExitError` |
+| `Wait() (*CommandResult, error)`                   | Block until the stream ends; non-zero exit includes `*CommandExitError`. May be called more than once |
+| `IsCompleted() bool`                                | Whether the end event was received; never blocks             |
 | `Disconnect()`                                     | Disconnect subscription but **do not kill** process          |
-| `Kill() bool`                                      | Kill the process                                             |
+| `Kill() bool`                                      | Kill the process (SIGKILL)                                   |
+
+The handle reads the output stream on a background goroutine from the moment it is created, like the official E2B SDK:
+the `RunOpts` / `ConnectOpts` callbacks are invoked as output arrives, and `Wait` only waits for the end and returns
+the accumulated result. `Wait` fails — with no result — when the stream was cut before the end event: after
+`Disconnect`, on `Timeout`, or on a stream error; `IsCompleted` stays `false` in all of these cases.
 
 ### `CommandResult` / `CommandExitError`
 
@@ -496,13 +582,13 @@ h.Disconnect()
 // if paused), then subscribe to the running command by pid and wait.
 sb2, _ := e2b.Connect(ctx, sandboxID) // persist sandboxID + pid outside the process yourself
 h2, _ := sb2.Commands.ConnectToProcess(ctx, pid)
-res, _ := h2.Wait(nil, nil)
+res, _ := h2.Wait()
 ```
 
 Lifecycle notes:
 
 - `Disconnect`, a timeout, or a dropped connection only cut the output stream — the process keeps running in the sandbox. Killing is always an explicit operation (`CommandHandle.Kill` / `Commands.Kill`).
-- `Wait` releases the output stream when it returns — on completion and on error alike; `Disconnect` is only needed to stop reading before the command ends.
+- `Wait` returns when the stream ends and only waits: the output callbacks are invoked from the handle's background reader, without `Wait`. A blocked `Wait` fails once `Disconnect`, a timeout or a stream failure cuts the stream; `Disconnect` is only needed to stop reading before the command ends.
 - A non-zero exit code makes `Wait` return `*CommandExitError` alongside the result.
 - Streaming stdout/stderr is delivered only to the connection that started the command; a reconnect receives no historical output. Redirect the command's output to a file and read it back with `sb.Files.Read` after reconnecting.
 - To reconnect from a new client process, the sandboxID and pid must be persisted outside the process (file/DB); without them the command cannot be attached to again.
@@ -532,6 +618,72 @@ fmt.Println("pid =", h.Pid())
 h.Kill()
 ```
 
+### Input Streams, Signals and Closing stdin
+
+`SendStdin` sends one piece of input per request. For an interactive command, open one ordered input stream with
+`StreamInput` and write to it through the returned `*CommandInputHandle`, like the official
+`sandbox.commands.streamInput(pid)`:
+
+```go
+h, _ := sb.Commands.Start(ctx, "cat", runtime.RunOpts{Stdin: true})
+
+in := sb.Commands.StreamInput(ctx, h.Pid()) // optional: StreamInputOpts{Timeout: ...}
+in.Send([]byte("hello ")) // only queues the input, in call order
+in.Send([]byte("world\n"))
+err := in.Close()         // ends the stream and waits for the runtime to acknowledge it
+
+// Send a signal to a running process (the same "not found" result as Kill: false, nil)
+sent, _ := sb.Commands.SendSignal(ctx, h.Pid(), process.Signal_SIGNAL_SIGTERM)
+
+// Signal EOF to a process started with Stdin: true. Requires envd support (see Differences below).
+// The official SDK has this call on the command handle; here it sits next to SendStdin, which
+// also addresses the process by PID.
+err = sb.Commands.CloseStdin(ctx, h.Pid())
+```
+
+- `Send` returns the stream's failure once the stream failed, and an error once the handle is closed or its stream
+  has ended. The bytes are copied, so the slice may be reused right after `Send`.
+- `Close` may be called more than once and returns the same result. **Ending the stream does not signal EOF to the
+  process**: `cat` keeps running until `CloseStdin` closes its stdin, or until it is killed. The context passed to
+  `StreamInput` also bounds the stream: canceling it fails the stream.
+- `StreamInputOpts.Timeout` bounds the whole input stream. Zero applies the default of 60s like the official SDK,
+  a negative value disables the limit. While the stream is idle the client sends keepalives.
+- `RunOpts.Tag` labels the command; `Commands.List` reports it back as `ProcessInfo.Tag`.
+- `RunOpts.Stdin` must be true for the process to read the input.
+
+---
+
+## PTY (Pseudo-Terminal)
+
+`sb.Pty` runs an interactive shell in a pseudo-terminal, like the official `sandbox.pty.create` /
+`sandbox.pty.connect`:
+
+```go
+h, _ := sb.Pty.Create(ctx, runtime.PtyCreateOpts{
+Cols:   80,
+Rows:   24,
+OnData: func(data []byte) { fmt.Print(string(data)) }, // the PTY's output, as it arrives
+})
+
+sb.Pty.SendInput(ctx, h.Pid(), []byte("echo hello\n"))
+sb.Pty.Resize(ctx, h.Pid(), 120, 40)
+h.Kill()
+```
+
+| Method                                                                 | Description                                                            |
+|------------------------------------------------------------------------|------------------------------------------------------------------------|
+| `Create(ctx, opts PtyCreateOpts) (*CommandHandle, error)`               | Start an interactive login shell (`/bin/bash -i -l`) in a new PTY       |
+| `Connect(ctx, pid uint32, opts ...PtyConnectOpts) (*CommandHandle, error)` | Connect to a running PTY by PID (listed by `Commands.List`)         |
+| `SendInput(ctx, pid uint32, data []byte) error`                         | Send input to the PTY (one request per call)                           |
+| `StreamInput(ctx, pid uint32, opts ...StreamInputOpts) *CommandInputHandle` | Open an ordered input stream to the PTY (same handle as for stdin) |
+| `Resize(ctx, pid uint32, cols, rows uint16) error`                      | Resize the terminal                                                      |
+| `Kill(ctx, pid uint32) (bool, error)`                                   | Kill the PTY with SIGKILL; returns `false, nil` if not found            |
+
+The PTY's output is one stream of bytes delivered to `PtyCreateOpts.OnData` / `PtyConnectOpts.OnData`; it goes neither
+to the stdout callbacks nor to the `Wait` result. The returned `CommandHandle` is the handle of the shell process
+(`Pid`, `Wait`, `IsCompleted`, `Disconnect`, `Kill`). The options and a complete example are documented in the
+[Runtime SDK PTY section](https://github.com/openkruise/agents-api/blob/master/runtime/README.md#pty-pseudo-terminal).
+
 ---
 
 ## Filesystem
@@ -554,6 +706,31 @@ the HTTP `/files` endpoint.
 | `ReadStream(ctx, path, user...) (io.ReadCloser, error)`             | Stream file content; caller must Close                      |
 | `Write(ctx, path, data []byte, user...) (*WriteInfo, error)`        | Write file content (binary); auto-creates parent dirs        |
 | `WriteText(ctx, path, content string, user...) (*WriteInfo, error)` | Write file content (text)                                    |
+| `WatchDir(ctx, path, onEvent, opts ...WatchOpts) (*WatchHandle, error)` | Watch a directory for changes and call `onEvent` for each one |
+
+`Rename` and `GetInfo` return an error when the server does not return the information of the file or directory,
+instead of an empty result.
+
+`WatchDir` reports the changes of a directory to a callback from a background goroutine, until the watch ends:
+
+```go
+exited := make(chan error, 1)
+watch, err := sb.Files.WatchDir(ctx, "/tmp/work", func(e runtime.FilesystemEvent) {
+fmt.Printf("%s %s\n", e.Type, e.Name) // e.g. "create sub/b.txt"
+}, runtime.WatchOpts{
+Recursive: true,
+Timeout:   30 * time.Second, // zero = default 60s, negative = no limit
+OnExit:    func(err error) { exited <- err },
+})
+if err != nil { /* the watch could not be started */ }
+// ...
+watch.Stop() // OnExit is called once, with a nil error
+err = <-exited // the error that ended the watch: the timeout, a stream failure, nil after Stop
+```
+
+The options (`WatchOpts`), the event types and the way a watch ends are documented in the
+[Runtime SDK Directory Watching section](https://github.com/openkruise/agents-api/blob/master/runtime/README.md#directory-watching).
+`WatchDir` takes neither `include_entry` nor `allow_network_mounts`.
 
 ### Examples
 
@@ -579,3 +756,36 @@ rc, _ := sb.Files.ReadStream(ctx, "/tmp/large.log")
 defer rc.Close()
 io.Copy(os.Stdout, rc)
 ```
+
+---
+
+## Differences with the official E2B SDK on Kruise Agents
+
+The API follows the official E2B SDK. What Kruise Agents does not support behaves as follows there (against the E2B
+cloud the official behaviour applies):
+
+| Official SDK                                                    | On Kruise Agents                                                                                                    |
+|-----------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|
+| `secure` (`WithSecure`, deprecated)                              | Ignored: the field is used neither by Kruise Agents nor by the E2B API                                               |
+| `mcp` (`WithMcp`)                                               | No effect                                                                                                            |
+| `network.allowPublicTraffic` (`WithNetwork`)                    | No effect                                                                                                            |
+| `network.maskRequestHost` (`WithNetwork`)                       | Rejected with 400 as soon as it is set                                                                               |
+| `egressProxy`                                                   | Rejected with 400 as soon as it is set. It cannot be set through this SDK: `api.SandboxNetworkConfig` has no such field |
+| `commands.closeStdin` (`Commands.CloseStdin`)                   | Depends on the sandbox's envd — see below |
+| `sandbox.updateNetwork` / `SandboxApi.updateNetwork`             | No wrapper is provided in this version of the Go SDK                                                                  |
+| Endpoints without a route on Kruise Agents (template builds, `/v2/templates`, volumes) | 404                                                                                          |
+
+- **`Commands.CloseStdin` requires envd support.** On Kruise Agents, availability depends on whether the envd running
+  in the target sandbox implements the `CloseStdin` RPC. If it does not, the call fails without signalling EOF.
+  Ending an input stream with `CommandInputHandle.Close` does not signal EOF, regardless of RPC support.
+- **The time limits of the new streams default to 60 seconds.** `PtyCreateOpts.Timeout`,
+  `PtyConnectOpts.Timeout`, `StreamInputOpts.Timeout` and `WatchOpts.Timeout` follow the official default: zero
+  applies 60s, a negative value disables the limit (the official SDKs take 0 for "no limit"). `RunOpts.Timeout`
+  and `ConnectOpts.Timeout` keep their own rule: zero means no limit.
+- **`Keepalive-Ping-Interval` is sent on the new streams only**: PTY create/connect, the input streams and the
+  directory watch. The existing `run`, `start` and `connect` requests do not send it yet.
+- **`WatchDir` takes neither `include_entry` nor `allow_network_mounts`.**
+- **Snapshots and templates.** `DeleteSnapshot` and `TemplateApi.Delete` always return `true` on Kruise Agents,
+  also when the snapshot or template does not exist. `TemplateApi.List` returns every template in one call, as
+  Kruise Agents does not paginate templates. `List` and `GetInfo` read through `/templates`, where the official SDK
+  uses `/v2/templates`. Snapshot creation takes a `Name` only, not the official `mode`.

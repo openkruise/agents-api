@@ -58,6 +58,9 @@ func WithAutoPause(autoPause bool) SandboxOption {
 }
 
 // WithSecure enables secure mode for the sandbox.
+//
+// Deprecated: the secure field is not used by Kruise Agents nor by the E2B API,
+// so this option has no effect. It is kept only so that existing callers keep compiling.
 func WithSecure(secure bool) SandboxOption {
 	return func(o *sandboxOptions) {
 		o.secure = secure
@@ -227,6 +230,23 @@ func (s *Sandbox) Pause(ctx context.Context) (string, error) {
 // Kill kills this sandbox.
 func (s *Sandbox) Kill(ctx context.Context) (bool, error) {
 	return s.api.Kill(ctx, s.SandboxID())
+}
+
+// CreateSnapshot creates a snapshot of this sandbox.
+// The returned SnapshotID can be passed to Create to create a new sandbox from the snapshot.
+func (s *Sandbox) CreateSnapshot(ctx context.Context, opts ...CreateSnapshotOpts) (*SnapshotInfo, error) {
+	return s.api.CreateSnapshot(ctx, s.SandboxID(), opts...)
+}
+
+// ListSnapshots lists the snapshots created from this sandbox.
+// As in the official SDK, the list is always scoped to this sandbox.
+func (s *Sandbox) ListSnapshots(ctx context.Context, opts ...ListSnapshotsOpts) (*SnapshotListResult, error) {
+	var o ListSnapshotsOpts
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	o.SandboxID = s.SandboxID()
+	return s.api.ListSnapshots(ctx, o)
 }
 
 // Close is an alias for Kill, intended for use with defer.

@@ -21,9 +21,12 @@ runtime/
 ├── client.go                     #   Client 结构体：New / NewWithConfig
 ├── k8s.go                        #   NewFromK8s：从 K8s 自动解析 sandboxID 和 runtimeToken
 ├── config.go                     #   Config 与 Options：Domain / Scheme / RuntimeToken / ...
-├── commands.go                   #   Commands：Run / Start / Kill / SendStdin / List / ConnectToProcess
-├── command_handle.go             #   CommandHandle：Wait / Disconnect / Kill
+├── commands.go                   #   Commands：Run / Start / List / Kill / SendSignal / SendStdin / CloseStdin / StreamInput / ConnectToProcess
+├── command_handle.go             #   CommandHandle：Wait / IsCompleted / Disconnect / Kill
+├── input_handle.go               #   CommandInputHandle：StreamInput 打开的有序输入流（Send / Close）
+├── pty.go                        #   Pty：Create / Connect / SendInput / StreamInput / Resize / Kill
 ├── filesystem.go                 #   Filesystem：List / Exists / GetInfo / MakeDir / Rename / Remove / Read / Write
+├── watch.go                      #   Filesystem.WatchDir：目录变更事件（WatchHandle / WatchOpts）
 ├── codeinterpreter.go            #   CodeInterpreter：RunCode / RunCodeStreaming / CreateContext / RemoveContext / ListContexts
 ├── codeinterpreter_types.go      #   代码解释器类型：Execution / Result / Logs / Context / 事件
 └── envd/                         #   protobuf 生成代码
@@ -118,10 +121,13 @@ func main() {
 | 方法                                                          | 说明                                           |
 |-------------------------------------------------------------|----------------------------------------------|
 | `Run(ctx, cmd, opts...) (*CommandResult, error)`            | **前台执行**：启动命令并等待完成，返回 stdout/stderr/exitCode |
-| `Start(ctx, cmd, opts...) (*CommandHandle, error)`          | **后台启动**：返回 handle，调用方决定何时 `Wait`            |
+| `Start(ctx, cmd, opts...) (*CommandHandle, error)`          | **后台启动**：返回 handle；输出回调无需调用 `Wait` 即会执行       |
 | `List(ctx) ([]ProcessInfo, error)`                          | 列出所有运行中的进程                                   |
 | `Kill(ctx, pid uint32) (bool, error)`                       | 向指定 PID 发送 SIGKILL；进程已不存在返回 `false, nil`     |
-| `SendStdin(ctx, pid uint32, data string) error`             | 向指定进程的 stdin 写入数据                            |
+| `SendSignal(ctx, pid uint32, signal process.Signal) (bool, error)` | 向指定 PID 发送信号（`process.Signal_SIGNAL_SIGTERM` 等）；进程已不存在返回 `false, nil` |
+| `SendStdin(ctx, pid uint32, data string) error`             | 向指定进程的 stdin 写入数据（每次调用一个请求）                  |
+| `CloseStdin(ctx, pid uint32) error`                          | 关闭进程的 stdin，即发送 EOF。需要 envd 支持（见下文“与 E2B 官方的差异”） |
+| `StreamInput(ctx, pid uint32, opts ...StreamInputOpts) *CommandInputHandle` | 打开一条发往进程 stdin 的有序输入流并开始发送 |
 | `ConnectToProcess(ctx, pid uint32, opts ...ConnectOpts) (*CommandHandle, error)` | 重新连接到一个已运行的进程，订阅其后续输出（支持 per-call 选项）  |
 
 ### `RunOpts` 字段
@@ -132,11 +138,12 @@ Envs       map[string]string // 进程环境变量
 Cwd        string            // 工作目录
 User       string            // 以该用户执行（镜像内须已存在，不含 ':'）；仅作用于 Run/Start；留空 = 默认（root）
 Shell      string            // Shell 程序（默认 /bin/bash，经 `-l -c <cmd>` 执行；镜像内无 bash 时可设 /bin/sh 等）
-Stdin      bool // 是否允许通过 SendStdin 写入
+Stdin      bool // 是否允许写入 stdin（SendStdin、StreamInput、CloseStdin）
+Tag        string // 命令的标签；List 会回报它（ProcessInfo.Tag）。留空则不带标签
 RequestTimeout time.Duration // 等待命令启动的时间上限；命令启动后即解除，不限制后续运行与输出。零值 = 客户端默认（60 秒）；Go 无禁用值——要放宽等待请设大该值（Java：requestTimeoutMs(0) = 禁用）
 Timeout    time.Duration // 整条命令流的时间上限（发起 start 到结束事件）。零值 = 不限制（E2B 官方 SDK 默认 60 秒，需要请显式设置）。超时只断流报错，进程仍在沙箱中运行
-OnStdout   func (string) // 流式 stdout 回调（前台执行）
-OnStderr   func (string) // 流式 stderr 回调（前台执行）
+OnStdout   func (string) // stdout 回调，每到达一块就调用一次（Run 与 Start 均如此，无需先调用 Wait）
+OnStderr   func (string) // stderr 回调，每到达一块就调用一次（Run 与 Start 均如此，无需先调用 Wait）
 }
 ```
 
@@ -150,6 +157,8 @@ OnStderr   func (string) // 流式 stderr 回调（前台执行）
 type ConnectOpts struct {
 RequestTimeout time.Duration // 等待 connect start event 的时间上限；事件到达即解除。零值 = 客户端默认（60 秒）；Go 无禁用值（Java：requestTimeoutMs(0) = 禁用）
 Timeout        time.Duration // 整条 connect 流的时间上限（发起 connect 到结束事件）。零值 = 不限制。超时只断流报错，进程仍在沙箱中运行
+OnStdout       func (string) // stdout 回调，每到达一块就调用一次（connect 之前产生的输出不会重放）
+OnStderr       func (string) // stderr 回调，每到达一块就调用一次
 }
 
 // 以可选尾参传入：c.Commands.ConnectToProcess(ctx, pid, runtime.ConnectOpts{Timeout: 30 * time.Second})
@@ -162,9 +171,16 @@ Timeout        time.Duration // 整条 connect 流的时间上限（发起 conne
 | 方法                                                 | 说明                                    |
 |----------------------------------------------------|---------------------------------------|
 | `Pid() uint32`                                     | 返回进程 PID                              |
-| `Wait(onStdout, onStderr) (*CommandResult, error)` | 阻塞等待结束；非 0 退出码会附带 `*CommandExitError` |
+| `Wait() (*CommandResult, error)`                    | 阻塞直到输出流结束；非 0 退出码会附带 `*CommandExitError`。可多次调用 |
+| `IsCompleted() bool`                                | 是否已收到结束事件；不会阻塞                     |
 | `Disconnect()`                                     | 断开订阅但**不杀进程**                         |
-| `Kill() bool`                                      | 杀掉进程                                  |
+| `Kill() bool`                                      | 杀掉进程（SIGKILL）                            |
+
+句柄在创建时即启动后台 goroutine 读取输出流，与官方 E2B SDK 一致：`RunOpts` / `ConnectOpts` 的回调在输出到达时被调用，
+`Wait` 只负责等待结束并返回累积的结果。若输出流在结束事件之前被切断，`Wait` 失败且不返回结果：
+调用 `Disconnect` 之后
+（`command stream disconnected; the process may still be running in the sandbox`）、`Timeout` 超时
+（`timed out ... (RunOpts.Timeout; ...)`）或输出流出错。这些情况下 `IsCompleted` 均保持 `false`。
 
 ### `CommandResult` / `CommandExitError`
 
@@ -206,13 +222,13 @@ h.Disconnect()
 
 // 之后在新的客户端进程上：按 pid 重新附着（pid 需自行持久化到进程外）并等待结束。
 h2, _ := c.Commands.ConnectToProcess(ctx, pid)
-res, _ := h2.Wait(nil, nil)
+res, _ := h2.Wait()
 ```
 
 生命周期要点：
 
 - `Disconnect`、超时或连接中断只切断输出流 —— 进程继续在沙箱内运行；终止进程始终是显式操作（`CommandHandle.Kill` / `Commands.Kill`）。
-- `Wait` 返回时即释放输出流 —— 正常结束与出错都会关闭流并取消其子 context；只有想在命令结束前停止读取时才需要 `Disconnect`。
+- `Wait` 在输出流结束时返回，且只负责等待：输出回调由句柄的后台读取 goroutine 调用，不需要调用 `Wait`。输出流被 `Disconnect`、超时或流错误切断时，阻塞中的 `Wait` 会失败；只有在命令结束前停止读取时才需要 `Disconnect`。
 - 非零退出码使 `Wait` 在返回结果的同时返回 `*CommandExitError`。
 - 流式 stdout/stderr 只投递给启动命令的那条连接，重连拿不到历史输出。需要历史输出请把命令输出重定向到文件，重连后用 `Files.Read` 读回。
 - 要在新客户端进程重连，sandboxID 与 pid 必须持久化到进程外（文件/DB）；没有它们就无法再次附着该命令。
@@ -242,6 +258,121 @@ fmt.Println("pid =", h.Pid())
 h.Kill()
 ```
 
+### 输入流、信号与关闭 stdin
+
+`SendStdin` 每次调用发送一段输入。对交互式命令，用 `StreamInput` 打开一条有序输入流，再通过返回的
+`*CommandInputHandle` 写入，与官方的 `sandbox.commands.streamInput(pid)` 一致：
+
+```go
+h, _ := c.Commands.Start(ctx, "cat", runtime.RunOpts{Stdin: true})
+
+in := c.Commands.StreamInput(ctx, h.Pid()) // 可选：StreamInputOpts{Timeout: ...}
+in.Send([]byte("hello ")) // 只把输入入队，按调用顺序发送
+in.Send([]byte("world\n"))
+err := in.Close()         // 结束输入流，并等待运行时确认
+
+// 向运行中的进程发送信号（进程不存在时与 Kill 相同：返回 false, nil）
+sent, _ := c.Commands.SendSignal(ctx, h.Pid(), process.Signal_SIGNAL_SIGTERM)
+
+// 向以 Stdin: true 启动的进程发送 EOF。需要 envd 支持（见下文“与 E2B 官方的差异”）。
+// 官方把这个调用放在命令句柄上；本 SDK 把它与同样按 PID 定位进程的 SendStdin 放在一起。
+err = c.Commands.CloseStdin(ctx, h.Pid())
+```
+
+- 输入流失败后，`Send` 返回该失败；句柄已关闭或其输入流已结束时，`Send` 返回错误。输入会被拷贝，
+  `Send` 返回后可以立即复用该切片。
+- `Close` 可以多次调用，返回相同的结果。**结束输入流不会向进程发送 EOF**：`cat` 会一直运行，直到
+  `CloseStdin` 关闭它的 stdin 或它被 kill。传给 `StreamInput` 的 context 同样约束输入流：取消它会使输入流失败。
+- `StreamInputOpts.Timeout` 约束整条输入流。零值采用官方默认的 60 秒，负值表示不限制。输入流空闲时，
+  客户端会发送保活消息。
+- `ProcessInfo.Tag` 带回启动时设置的 `RunOpts.Tag`，便于在 `List` 的结果中区分命令。
+- 进程要读取输入，必须以 `RunOpts.Stdin = true` 启动。
+
+---
+
+## PTY（伪终端）
+
+`c.Pty` 在伪终端中运行一个交互式 shell，与官方的 `sandbox.pty.create` / `sandbox.pty.connect` 对应。PTY 有
+自己的输入方法和自己的输出回调：输出是单一路径的字节流，投递给 `OnData` —— 它不是命令输出，既不进
+stdout 回调，也不进 `Wait` 的结果。
+
+### 方法
+
+| 方法                                                                 | 说明                                                     |
+|------------------------------------------------------------------------|----------------------------------------------------------|
+| `Create(ctx, opts PtyCreateOpts) (*CommandHandle, error)`               | 在新的 PTY 中启动交互式登录 shell（`/bin/bash -i -l`）                |
+| `Connect(ctx, pid uint32, opts ...PtyConnectOpts) (*CommandHandle, error)` | 按 PID 连接到运行中的 PTY（PID 见 `Commands.List`）                |
+| `SendInput(ctx, pid uint32, data []byte) error`                         | 向 PTY 发送输入（每次调用一个请求）                                      |
+| `StreamInput(ctx, pid uint32, opts ...StreamInputOpts) *CommandInputHandle` | 打开一条发往 PTY 的有序输入流（句柄类型与 stdin 相同）                      |
+| `Resize(ctx, pid uint32, cols, rows uint16) error`                      | 调整终端大小                                                   |
+| `Kill(ctx, pid uint32) (bool, error)`                                   | 用 SIGKILL 结束 PTY；进程已不存在返回 `false, nil`                      |
+
+```go
+type PtyCreateOpts struct {
+Cols, Rows uint16     // 终端大小（必填）
+OnData      func([]byte) // 输出到达时接收 PTY 的输出；不设置则输出被丢弃
+Timeout     time.Duration // 输出流的时限。零值 = 默认 60 秒（与官方一致）；负值 = 不限制
+RequestTimeout time.Duration // 等待 PTY 启动的时限；零值 = 客户端默认（60 秒）
+User        string      // 以该用户运行 shell（规则同 RunOpts.User）
+Envs        map[string]string // 环境变量；TERM、LANG、LC_ALL 默认为 xterm-256color 与 C.UTF-8
+Cwd         string      // 工作目录；留空 = 该用户的 home 目录
+}
+
+type PtyConnectOpts struct {
+OnData      func([]byte) // 输出到达时接收 PTY 的输出
+Timeout     time.Duration // 语义同 PtyCreateOpts.Timeout
+RequestTimeout time.Duration // 语义同 PtyCreateOpts.RequestTimeout
+}
+```
+
+返回的 `CommandHandle` 是这个 shell 进程的句柄：`Pid`、`Wait`（等到 shell 退出）、`IsCompleted`、
+`Disconnect`（停止接收输出，shell 继续运行）和 `Kill`。
+
+### 示例
+
+```go
+var out bytes.Buffer
+h, _ := c.Pty.Create(ctx, runtime.PtyCreateOpts{
+Cols:   80,
+Rows:   24,
+OnData: func(data []byte) { out.Write(data) },
+Timeout: 2 * time.Minute,
+})
+pid := h.Pid()
+
+c.Pty.SendInput(ctx, pid, []byte("echo hello\n"))
+c.Pty.Resize(ctx, pid, 120, 40)
+
+// 用一条有序输入流发送输入，而不是每段输入发一个请求
+in := c.Pty.StreamInput(ctx, pid)
+in.Send([]byte("echo more\n"))
+in.Close()
+
+h.Disconnect() // shell 继续运行
+h2, _ := c.Pty.Connect(ctx, pid, runtime.PtyConnectOpts{OnData: func(data []byte) { out.Write(data) }})
+h2.Kill()
+```
+
+---
+
+## 与 E2B 官方的差异
+
+数据面 API 以官方 E2B JS SDK 为准。以下是两者不一致之处，以及同一调用在 Kruise Agents 与 E2B 官方云上表现不同之处：
+
+- **`CloseStdin` 需要 envd 支持。** 在 Kruise Agents 上，能否调用取决于目标沙箱中运行的 envd 是否实现
+  `CloseStdin` RPC。若未实现，调用会失败，不会向进程发送 EOF。无论是否支持该 RPC，使用
+  `CommandInputHandle.Close` 结束输入流都不会发送 EOF。
+- **新增流的时限默认 60 秒。** `PtyCreateOpts.Timeout`、`PtyConnectOpts.Timeout`、`StreamInputOpts.Timeout`
+  和 `WatchOpts.Timeout` 采用官方默认值：零值即 60 秒，负值表示不限制（官方 SDK 用 0 表示“不限制”；Go 里
+  零值 `time.Duration` 无法与未设置区分）。`RunOpts.Timeout` 与 `ConnectOpts.Timeout` 保持原有规则：零值表示不限制。
+- **`Keepalive-Ping-Interval` 只在新增的流上发送**：PTY 的创建与连接、输入流和目录监听。现有的 `run`、
+  `start`、`connect` 请求暂不发送该请求头。
+- **`WatchDir` 不支持 `include_entry` 和 `allow_network_mounts`**，官方 SDK 的这两个参数未提供。
+- **与官方 Python SDK 的差异：** Python 同步版的 `send_input` 在一次调用里传入一组数据块，没有输入流对象；
+  同步版的 `watch_dir` 不接收回调，而是返回句柄，再用 `get_new_events` 拉取事件。这两处本 SDK 都以 JS SDK
+  为准。另外，Python 的 `rename` 在服务端没有返回文件信息时返回空的文件信息、不报错；本 SDK 的 `Rename`
+  和 `GetInfo` 在这种情况下直接报错。
+
 ---
 
 ## 文件系统（Filesystem）
@@ -263,6 +394,47 @@ h.Kill()
 | `ReadStream(ctx, path, user...) (io.ReadCloser, error)`             | 流式读取文件；调用方需关闭            |
 | `Write(ctx, path, data []byte, user...) (*WriteInfo, error)`        | 写入文件内容（二进制）；自动创建父目录            |
 | `WriteText(ctx, path, content string, user...) (*WriteInfo, error)` | 写入文件内容（文本）                     |
+| `WatchDir(ctx, path, onEvent, opts ...WatchOpts) (*WatchHandle, error)` | 监听目录变更，每发生一次变更调用一次 `onEvent` |
+
+服务端没有返回文件或目录的信息时，`Rename` 和 `GetInfo` 直接报错，而不是返回空结果。
+
+### 目录监听
+
+`WatchDir` 在后台 goroutine 中把目录的变更报告给回调，直到监听结束：
+
+```go
+exited := make(chan error, 1)
+watch, err := c.Files.WatchDir(ctx, "/tmp/work", func(e runtime.FilesystemEvent) {
+fmt.Printf("%s %s\n", e.Type, e.Name) // 例如 "create sub/b.txt"
+}, runtime.WatchOpts{
+Recursive: true,
+Timeout:   30 * time.Second, // 零值 = 默认 60 秒，负值 = 不限制
+OnExit:    func(err error) { exited <- err },
+})
+if err != nil { /* 监听未能启动 */ }
+// ...
+watch.Stop() // OnExit 被调用一次，err 为 nil
+err = <-exited // 结束监听的原因：超时、流错误；Stop 之后为 nil
+```
+
+```go
+type FilesystemEvent struct {
+Name string             // 发生变更的条目的路径，相对于被监听的目录
+Type FilesystemEventType // FilesystemEventChmod、FilesystemEventCreate、FilesystemEventRemove、FilesystemEventRename 或 FilesystemEventWrite
+}
+
+type WatchOpts struct {
+Recursive      bool          // 是否同时监听子目录
+Timeout        time.Duration // 整个监听的时限；零值 = 默认 60 秒，负值 = 不限制
+RequestTimeout time.Duration // 等待监听启动的时限；零值 = 客户端默认，负值 = 只受 context 约束
+OnExit         func(error)   // 监听结束时恰好调用一次，参数为结束监听的原因，正常结束为 nil
+}
+```
+
+- 运行时确认监听后 `WatchDir` 才返回，事件在此之后投递。本 SDK 不认识的事件类型会被跳过。
+- 调用 `WatchHandle.Stop`（`OnExit(nil)`）、`WatchOpts.Timeout` 到期、传给 `WatchDir` 的 context 被取消
+  或流出错时，监听结束。取消 context 时，`OnExit` 收到该取消的错误。
+- `Stop` 可以多次调用。
 
 ### 示例
 

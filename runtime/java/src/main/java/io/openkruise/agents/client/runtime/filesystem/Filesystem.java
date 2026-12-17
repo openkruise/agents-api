@@ -6,6 +6,7 @@ import io.openkruise.agents.client.runtime.RuntimeConfig;
 import io.openkruise.agents.client.runtime.envd.filesystem.*;
 import io.openkruise.agents.client.runtime.exceptions.SandboxException;
 import io.openkruise.agents.client.runtime.utils.ConnectStreamReader;
+import okhttp3.Call;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -20,11 +21,16 @@ import java.io.Reader;
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -37,6 +43,11 @@ import java.util.logging.Logger;
 public class Filesystem {
     private static final Logger LOG = Logger.getLogger(Filesystem.class.getName());
     private static final JsonFormat.Parser PROTO_PARSER = JsonFormat.parser().ignoringUnknownFields();
+    /**
+     * Bounds the wait for a watch to start (WatchOptions.requestTimeoutMs); a
+     * task is scheduled per watch and cancelled once the start event arrived.
+     */
+    private static final ScheduledThreadPoolExecutor WATCH_START_SCHEDULER = createWatchdogScheduler();
     private final String sandboxID;
     private final RuntimeConfig config;
     private final OkHttpClient httpClient;
@@ -44,6 +55,16 @@ public class Filesystem {
     /** Tracks active WatchHandles so they can be closed when the client shuts down (M5). */
     private final Set<WatchHandle> activeWatchHandles =
         ConcurrentHashMap.newKeySet();
+
+    private static ScheduledThreadPoolExecutor createWatchdogScheduler() {
+        ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(1, runnable -> {
+            Thread thread = new Thread(runnable, "filesystem-watch-watchdog");
+            thread.setDaemon(true);
+            return thread;
+        });
+        scheduler.setRemoveOnCancelPolicy(true);
+        return scheduler;
+    }
 
     public Filesystem(String sandboxID, RuntimeConfig config, OkHttpClient httpClient, OkHttpClient streamingClient) {
         this.sandboxID = Objects.requireNonNull(sandboxID, "sandboxID cannot be null");
@@ -133,8 +154,26 @@ public class Filesystem {
      * @param oldPath path to the file or directory to rename
      * @param newPath new path for the file or directory
      * @return information about renamed file or directory
+     * @deprecated use {@link #rename(String, String)}, which returns the
+     *             information of the renamed entry; this alias only reports
+     *             whether the request succeeded
      */
+    @Deprecated
     public boolean move(String oldPath, String newPath) {
+        return rename(oldPath, newPath) != null;
+    }
+
+    /**
+     * Renames (moves) a file or directory and returns information about the
+     * renamed entry.
+     *
+     * @param oldPath path to the file or directory to rename
+     * @param newPath new path for the file or directory
+     * @return information about the renamed file or directory
+     * @throws SandboxException when the runtime returned no information about
+     *         the renamed entry
+     */
+    public EntryInfo rename(String oldPath, String newPath) {
         MoveRequest params = MoveRequest.newBuilder()
             .setSource(oldPath)
             .setDestination(newPath)
@@ -142,14 +181,26 @@ public class Filesystem {
 
         Request request = config.buildHttpRequest(EnvdMethods.FILESYSTEM_SERVICE, EnvdMethods.FS_MOVE, params, sandboxID);
 
+        MoveResponse moveResponse;
         try (Response response = httpClient.newCall(request).execute()) {
             if (!response.isSuccessful()) {
                 throw new IOException("Move HTTP request failed: " + response.code() + " " + response.message());
             }
-            return response.isSuccessful();
+
+            Reader reader = response.body().charStream();
+            MoveResponse.Builder builder = MoveResponse.newBuilder();
+            PROTO_PARSER.merge(reader, builder);
+            moveResponse = builder.build();
         } catch (Exception e) {
-            throw new RuntimeException("Failed to move", e);
+            throw new RuntimeException("Failed to rename", e);
         }
+        // Like the official E2B SDKs, a response without information about
+        // the renamed entry is an error rather than an empty result.
+        if (!moveResponse.hasEntry()) {
+            throw new SandboxException(
+                "Expected to receive information about the moved object: " + oldPath + " -> " + newPath);
+        }
+        return toEntryInfo(moveResponse.getEntry());
     }
 
     /**
@@ -213,6 +264,7 @@ public class Filesystem {
 
         Request request = config.buildHttpRequest(EnvdMethods.FILESYSTEM_SERVICE, EnvdMethods.FS_STAT, params, sandboxID);
 
+        StatResponse statResponse;
         try (Response response = httpClient.newCall(request).execute()) {
             if (!response.isSuccessful()) {
                 throw new IOException("Stat HTTP request failed: " + response.code() + " " + response.message());
@@ -221,12 +273,17 @@ public class Filesystem {
             Reader reader = response.body().charStream();
             StatResponse.Builder builder = StatResponse.newBuilder();
             PROTO_PARSER.merge(reader, builder);
-            StatResponse statResponse = builder.build();
-
-            return toEntryInfo(statResponse.getEntry());
+            statResponse = builder.build();
         } catch (Exception e) {
             throw new RuntimeException("Failed to get file info: " + path, e);
         }
+        // Like the official E2B SDKs, a response without file information is
+        // an error rather than an empty result.
+        if (!statResponse.hasEntry()) {
+            throw new SandboxException(
+                "Expected to receive information about the file or directory: " + path);
+        }
+        return toEntryInfo(statResponse.getEntry());
     }
 
     /**
@@ -528,7 +585,8 @@ public class Filesystem {
     // ======================== Directory watching ========================
 
     /**
-     * Start watching a directory for filesystem events.
+     * Start watching a directory for filesystem events, with the default
+     * limits (the watch ends after {@link RuntimeConfig#DEFAULT_STREAM_TIMEOUT_MS}).
      *
      * @param path    path to directory to watch
      * @param onEvent callback to call when an event in the directory occurs
@@ -539,7 +597,8 @@ public class Filesystem {
     }
 
     /**
-     * Start watching a directory for filesystem events.
+     * Start watching a directory for filesystem events, with the default time
+     * limit ({@link RuntimeConfig#DEFAULT_STREAM_TIMEOUT_MS}).
      *
      * @param path      path to directory to watch
      * @param recursive whether to watch subdirectories recursively
@@ -547,18 +606,87 @@ public class Filesystem {
      * @return WatchHandle object for stopping watching directory
      */
     public WatchHandle watchDir(String path, boolean recursive, Consumer<WatchHandle.FilesystemEvent> onEvent) {
-        WatchDirRequest watchReq = WatchDirRequest.newBuilder().setPath(path).setRecursive(recursive).build();
+        return watchDir(path, new WatchOptions().recursive(recursive).onEvent(onEvent));
+    }
+
+    /**
+     * Start watching a directory and call the options' {@code onEvent} for
+     * each change in it, from a background thread, until the watch ends: when
+     * {@link WatchHandle#stop()} is called, when the options' time limit
+     * expires, or when the stream fails. The options' {@code onExit} reports
+     * how it ended.
+     * <p>
+     * The returned handle is ready: the runtime has confirmed the watch.
+     * Events of a kind this SDK does not know are skipped, like in the
+     * official E2B SDK.
+     *
+     * @param path    path to directory to watch
+     * @param options the options of the watch
+     * @return WatchHandle object for stopping watching directory
+     */
+    public WatchHandle watchDir(String path, WatchOptions options) {
+        if (path == null || path.trim().isEmpty()) {
+            throw new IllegalArgumentException("Path cannot be null or empty");
+        }
+        if (options == null) {
+            throw new IllegalArgumentException("Options cannot be null");
+        }
+        WatchDirRequest watchReq = WatchDirRequest.newBuilder()
+            .setPath(path).setRecursive(options.isRecursive()).build();
+
+        // The runtime sends keepalives on the watch stream so that an idle
+        // watch is not dropped by a proxy in between.
+        Map<String, String> extraHeaders = new HashMap<>();
+        extraHeaders.put(RuntimeConfig.KEEPALIVE_PING_INTERVAL_HEADER,
+            RuntimeConfig.KEEPALIVE_PING_INTERVAL_HEADER_VALUE);
 
         // Initiate request via Connect Protocol Server-Streaming
-        Request httpRequest = config.buildStreamingRequest(EnvdMethods.FILESYSTEM_SERVICE, EnvdMethods.FS_WATCH_DIR, watchReq, sandboxID);
+        Request httpRequest = config.buildStreamingRequest(EnvdMethods.FILESYSTEM_SERVICE,
+            EnvdMethods.FS_WATCH_DIR, watchReq, sandboxID, extraHeaders);
+        Call call = streamingClient.newCall(httpRequest);
+        // Overall limit of the watch (WatchOptions.timeoutMs): unset
+        // defaults to 60s like the official E2B SDK, zero means no limit. On
+        // timeout OkHttp cancels the call and the watch ends with the
+        // timeout error reported to onExit.
+        long timeoutMs = options.getTimeoutMs() == null
+            ? RuntimeConfig.DEFAULT_STREAM_TIMEOUT_MS : options.getTimeoutMs();
+        if (timeoutMs > 0) {
+            call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS);
+        }
+        // The wait for the watch to start is bounded by the request timeout
+        // (WatchOptions.requestTimeoutMs, else the client-level value), and
+        // only that wait: the watchdog is disarmed once the start event
+        // arrived. Zero disables the wait.
+        long requestTimeoutMs = options.getRequestTimeoutMs() != null
+            ? options.getRequestTimeoutMs() : config.getRequestTimeoutMs();
+        String requestTimeoutSource = options.getRequestTimeoutMs() != null
+            ? "WatchOptions.requestTimeoutMs" : "client-level request timeout";
+        AtomicBoolean watchdogFired = new AtomicBoolean(false);
+        ScheduledFuture<?> requestWatchdog = requestTimeoutMs > 0
+            ? WATCH_START_SCHEDULER.schedule(() -> {
+                watchdogFired.set(true);
+                call.cancel();
+            }, requestTimeoutMs, TimeUnit.MILLISECONDS)
+            : null;
+
         Response response;
         try {
             // noinspection WithSSRFCheckingInspection
-            response = streamingClient.newCall(httpRequest).execute();
+            response = call.execute();
         } catch (IOException e) {
+            disarm(requestWatchdog);
+            if (watchdogFired.get()) {
+                throw new SandboxException(watchStartTimeoutMessage(requestTimeoutMs, requestTimeoutSource), e);
+            }
+            // The overall limit (armed on the call) may be shorter than the
+            // wait for the start event.
+            if (timeoutMs > 0 && call.isCanceled()) {
+                throw new SandboxException(watchTimedOutMessage(timeoutMs), e);
+            }
             throw new SandboxException("Failed to watch directory", e);
         }
         if (!response.isSuccessful()) {
+            disarm(requestWatchdog);
             String msg = "WatchDir HTTP request failed: " + response.code() + " " + response.message();
             response.close();
             throw new SandboxException(msg);
@@ -568,35 +696,122 @@ public class Filesystem {
         ConnectStreamReader<WatchDirResponse> streamReader =
             new ConnectStreamReader<>(responseStream, WatchDirResponse.parser());
 
-        // Start background thread to read event stream
-        Thread watchThread = new Thread(() -> {
-            try {
-                while (streamReader.hasNext()) {
-                    WatchDirResponse watchResponse = streamReader.next();
-                    // WatchDirResponse is oneof event { StartEvent, FilesystemEvent, KeepAlive }
-                    if (watchResponse.hasFilesystem()) {
-                        FilesystemEvent fsEvent = watchResponse.getFilesystem();
-                        WatchHandle.FilesystemEvent event = new WatchHandle.FilesystemEvent(
-                            fsEvent.getName(),
-                            mapEventType(fsEvent.getType()));
-                        if (onEvent != null) {
-                            onEvent.accept(event);
-                        }
-                    }
-                    // Ignore start and keepalive events
+        boolean handedOff = false;
+        try {
+            // Wait for the start event: the runtime confirms the watch with
+            // it, so the returned handle is ready.
+            if (!streamReader.hasNext()) {
+                if (watchdogFired.get()) {
+                    throw new SandboxException(watchStartTimeoutMessage(requestTimeoutMs, requestTimeoutSource),
+                        streamReader.getLastError());
                 }
-            } catch (Exception e) {
-                LOG.log(Level.WARNING, "Watch directory stream error for path: " + path, e);
-            } finally {
-                streamReader.close();
+                String trailerError = streamReader.getTrailerError();
+                if (timeoutMs > 0 && call.isCanceled()) {
+                    throw new SandboxException(watchTimedOutMessage(timeoutMs), streamReader.getLastError());
+                }
+                throw new SandboxException("Failed to watch directory: "
+                    + (trailerError != null ? trailerError : "no response from server"));
             }
-        }, "watchDir-" + path);
-        watchThread.setDaemon(true);
-        watchThread.start();
+            WatchDirResponse firstEvent = streamReader.next();
+            if (!firstEvent.hasStart()) {
+                throw new SandboxException("Failed to watch directory: expected start event");
+            }
 
-        WatchHandle handle = new WatchHandle(streamReader, response);
-        activeWatchHandles.add(handle);
-        return handle;
+            // Ownership handoff: once handedOff is set the finally block no
+            // longer closes the stream — the handle and its background
+            // thread take it over.
+            WatchHandle handle = new WatchHandle(streamReader, response, call::cancel);
+            // Tracked before the thread starts, so a concurrent
+            // closeAllWatchHandles cannot miss a watch it should stop.
+            activeWatchHandles.add(handle);
+            Thread watchThread = new Thread(
+                () -> readWatchStream(handle, streamReader, call, path, options, timeoutMs),
+                "watchDir-" + path);
+            watchThread.setDaemon(true);
+            watchThread.start();
+            handedOff = true;
+            return handle;
+        } finally {
+            // Close exactly once on every failure path. Also disarm the
+            // request watchdog so it never fires mid-stream (null when the
+            // wait was disabled).
+            if (!handedOff) {
+                streamReader.close();
+                response.close();
+            }
+            disarm(requestWatchdog);
+        }
+    }
+
+    /** Dispatches the watch events until the stream ends, then reports how
+     * it ended to the options' onExit — with null after WatchHandle.stop or
+     * a clean end of the stream, else with the error that ended it. It is
+     * the only reader of the stream. */
+    private void readWatchStream(WatchHandle handle, ConnectStreamReader<WatchDirResponse> streamReader,
+                                 Call call, String path, WatchOptions options, long timeoutMs) {
+        SandboxException exit = null;
+        try {
+            while (streamReader.hasNext()) {
+                WatchDirResponse watchResponse = streamReader.next();
+                // WatchDirResponse is oneof event { StartEvent, FilesystemEvent, KeepAlive }
+                if (!watchResponse.hasFilesystem() || options.getOnEvent() == null) {
+                    // Ignore start and keepalive events
+                    continue;
+                }
+                FilesystemEvent fsEvent = watchResponse.getFilesystem();
+                WatchHandle.FilesystemEventType eventType = mapEventType(fsEvent.getType());
+                if (eventType == null) {
+                    // An event type this SDK does not know: skipped.
+                    continue;
+                }
+                options.getOnEvent().accept(new WatchHandle.FilesystemEvent(fsEvent.getName(), eventType));
+            }
+        } catch (Exception e) {
+            exit = new SandboxException("Error while reading the directory events", e);
+        } finally {
+            streamReader.close();
+            if (exit == null && !handle.isStopped()) {
+                IOException lastError = streamReader.getLastError();
+                String trailerError = streamReader.getTrailerError();
+                // By this point the request watchdog is disarmed, so a
+                // canceled call can only be the overall watch timeout
+                // (a stop is filtered out by the handle's flag above).
+                if (lastError != null && timeoutMs > 0 && call.isCanceled()) {
+                    exit = new SandboxException(watchTimedOutMessage(timeoutMs), lastError);
+                } else if (lastError != null) {
+                    String message = lastError.getMessage();
+                    exit = new SandboxException("Watch directory stream failed: "
+                        + (message != null ? message : lastError.getClass().getSimpleName()), lastError);
+                } else if (trailerError != null) {
+                    exit = new SandboxException("Watch directory stream failed: " + trailerError);
+                }
+            }
+            activeWatchHandles.remove(handle);
+            if (options.getOnExit() != null) {
+                try {
+                    options.getOnExit().accept(exit);
+                } catch (Exception e) {
+                    // Like the official E2B SDK, an onExit callback that
+                    // throws must not break the watch's shutdown.
+                    LOG.log(Level.WARNING, "Watch directory onExit callback failed for path: " + path, e);
+                }
+            }
+        }
+    }
+
+    private static void disarm(ScheduledFuture<?> watchdog) {
+        if (watchdog != null) {
+            watchdog.cancel(false);
+        }
+    }
+
+    private static String watchTimedOutMessage(long timeoutMs) {
+        return "Timed out after " + timeoutMs + "ms (WatchOptions.timeoutMs)";
+    }
+
+    private static String watchStartTimeoutMessage(long requestTimeoutMs, String source) {
+        return "Timed out after " + requestTimeoutMs + "ms waiting for the watch to start ("
+            + source + ")";
     }
 
     /**
@@ -614,6 +829,8 @@ public class Filesystem {
         activeWatchHandles.clear();
     }
 
+    /** Maps an event type of the runtime; returns null for one this SDK does
+     * not know. */
     private WatchHandle.FilesystemEventType mapEventType(EventType eventType) {
         switch (eventType) {
             case EVENT_TYPE_CHMOD:
@@ -627,7 +844,89 @@ public class Filesystem {
             case EVENT_TYPE_WRITE:
                 return WatchHandle.FilesystemEventType.WRITE;
             default:
-                return WatchHandle.FilesystemEventType.WRITE;
+                return null;
+        }
+    }
+
+    /** Options for {@link #watchDir(String, WatchOptions)}. */
+    public static class WatchOptions {
+        private boolean recursive;
+        private Long timeoutMs;
+        private Long requestTimeoutMs;
+        private Consumer<WatchHandle.FilesystemEvent> onEvent;
+        private Consumer<SandboxException> onExit;
+
+        /** Sets whether to also watch the subdirectories of the directory. */
+        public WatchOptions recursive(boolean recursive) {
+            this.recursive = recursive;
+            return this;
+        }
+
+        /**
+         * Sets the maximum duration in milliseconds of the watch, from the
+         * moment it is started. Once it expires the watch ends and
+         * {@link #onExit(Consumer)} is called with the timeout error. Unset
+         * uses the default of 60 seconds, like the official E2B SDK; zero
+         * means no limit.
+         */
+        public WatchOptions timeoutMs(long timeoutMs) {
+            if (timeoutMs < 0) {
+                throw new IllegalArgumentException("Timeout must not be negative (zero means no limit)");
+            }
+            this.timeoutMs = timeoutMs;
+            return this;
+        }
+
+        /**
+         * Sets the time limit in milliseconds for waiting for the watch to
+         * start — the wait until the runtime confirms with a start event.
+         * Once the start event arrives the limit is disarmed and does not
+         * restrict how long the watch may keep running afterwards. Zero
+         * disables the wait; when unset, falls back to the client-level
+         * request timeout (60s by default).
+         */
+        public WatchOptions requestTimeoutMs(long requestTimeoutMs) {
+            if (requestTimeoutMs < 0) {
+                throw new IllegalArgumentException("RequestTimeout must not be negative (zero disables the wait)");
+            }
+            this.requestTimeoutMs = requestTimeoutMs;
+            return this;
+        }
+
+        /** Sets the callback receiving each event of the watched directory,
+         * as it arrives. It is invoked on the watch's read thread. */
+        public WatchOptions onEvent(Consumer<WatchHandle.FilesystemEvent> onEvent) {
+            this.onEvent = onEvent;
+            return this;
+        }
+
+        /** Sets the callback called exactly once when the watch has ended:
+         * with the error that ended it, or with null after
+         * {@link WatchHandle#stop()} or a clean end of the stream. It is
+         * invoked on the watch's read thread, after the last event. */
+        public WatchOptions onExit(Consumer<SandboxException> onExit) {
+            this.onExit = onExit;
+            return this;
+        }
+
+        public boolean isRecursive() {
+            return recursive;
+        }
+
+        public Long getTimeoutMs() {
+            return timeoutMs;
+        }
+
+        public Long getRequestTimeoutMs() {
+            return requestTimeoutMs;
+        }
+
+        public Consumer<WatchHandle.FilesystemEvent> getOnEvent() {
+            return onEvent;
+        }
+
+        public Consumer<SandboxException> getOnExit() {
+            return onExit;
         }
     }
 

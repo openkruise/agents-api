@@ -26,6 +26,10 @@ public final class EnvdMethods {
     public static final String PROCESS_SEND_SIGNAL = "SendSignal";
     /** Close standard input */
     public static final String PROCESS_CLOSE_STDIN = "CloseStdin";
+    /** Stream input to a process or PTY (Client-Streaming) */
+    public static final String PROCESS_STREAM_INPUT = "StreamInput";
+    /** Update a process, e.g. resize a PTY */
+    public static final String PROCESS_UPDATE = "Update";
 
     // Filesystem service
 

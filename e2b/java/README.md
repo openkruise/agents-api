@@ -16,12 +16,15 @@ operations) APIs.
 
 ## Overview
 
-| Class              | Description                                                                                        |
-|--------------------|----------------------------------------------------------------------------------------------------|
-| `ConnectionConfig` | Connection configuration with Builder pattern, supports environment variables, custom OkHttpClient |
-| `SandboxApi`       | Control plane: create, connect, list, kill, pause, setTimeout                                      |
-| `Sandbox`          | Data plane entry: commands, files, codeInterpreter                                                 |
-| `SandboxInfo`      | Immutable sandbox information returned by list/getInfo                                             |
+| Class                  | Description                                                                                        |
+|------------------------|----------------------------------------------------------------------------------------------------|
+| `ConnectionConfig`     | Connection configuration with Builder pattern, supports environment variables, custom OkHttpClient |
+| `SandboxApi`           | Control plane: create, connect, list, kill, pause, setTimeout, snapshots, network update           |
+| `TemplateApi`          | Control plane: list, get info and delete templates                                                 |
+| `Sandbox`              | Data plane entry: commands, files, codeInterpreter, pty                                             |
+| `SandboxInfo`          | Immutable sandbox information returned by list/getInfo                                             |
+| `SnapshotInfo`         | Snapshot information returned by createSnapshot/listSnapshots                                      |
+| `SnapshotListResult`   | One page of snapshots and the cursor of the next page, returned by listSnapshots                   |
 
 ## Quick Start
 

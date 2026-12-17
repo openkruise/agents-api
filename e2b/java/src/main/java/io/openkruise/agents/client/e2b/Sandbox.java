@@ -1,9 +1,11 @@
 package io.openkruise.agents.client.e2b;
 
+import io.openkruise.agents.client.e2b.api.invoker.ApiException;
 import io.openkruise.agents.client.runtime.codeinterpreter.CodeInterpreter;
 import io.openkruise.agents.client.runtime.RuntimeClient;
 import io.openkruise.agents.client.runtime.RuntimeConfig;
 import io.openkruise.agents.client.runtime.commands.Commands;
+import io.openkruise.agents.client.runtime.commands.Pty;
 import io.openkruise.agents.client.runtime.filesystem.Filesystem;
 
 /**
@@ -19,6 +21,8 @@ public class Sandbox implements AutoCloseable {
     public final Filesystem files;
     /** Code interpreter for executing code in the sandbox */
     public final CodeInterpreter codeInterpreter;
+    /** PTY sessions within the sandbox */
+    public final Pty pty;
 
     private final String sandboxID;
     private final ConnectionConfig config;
@@ -33,6 +37,7 @@ public class Sandbox implements AutoCloseable {
         this.commands = runtimeClient.commands;
         this.files = runtimeClient.files;
         this.codeInterpreter = runtimeClient.codeInterpreter;
+        this.pty = runtimeClient.pty;
     }
 
     public String getSandboxID() {
@@ -49,6 +54,23 @@ public class Sandbox implements AutoCloseable {
 
     public RuntimeClient getRuntimeClient() {
         return runtimeClient;
+    }
+
+    /**
+     * Creates a snapshot of this sandbox.
+     * The returned snapshot ID can be passed to {@link SandboxApi#create(String)}
+     * as the template, to create a sandbox from the snapshot.
+     *
+     * @param name optional name of the snapshot template; null or empty lets the
+     *             server choose one
+     */
+    public SnapshotInfo createSnapshot(String name) throws ApiException {
+        return new SandboxApi(config).createSnapshot(sandboxID, name);
+    }
+
+    /** Lists the snapshots created from this sandbox. As in the official SDK, the list is always scoped to this sandbox. */
+    public SnapshotListResult listSnapshots() throws ApiException {
+        return new SandboxApi(config).listSnapshots(sandboxID);
     }
 
     /** Closes the HTTP connection and releases thread pools. Does NOT terminate the sandbox. */

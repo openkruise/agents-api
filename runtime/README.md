@@ -21,9 +21,12 @@ runtime/
 ├── client.go                     #   Client struct: New / NewWithConfig
 ├── k8s.go                        #   NewFromK8s: auto-resolve sandboxID and runtimeToken from K8s
 ├── config.go                     #   Config & Options: Domain / Scheme / RuntimeToken / ...
-├── commands.go                   #   Commands: Run / Start / Kill / SendStdin / List / ConnectToProcess
-├── command_handle.go             #   CommandHandle: Wait / Disconnect / Kill
+├── commands.go                   #   Commands: Run / Start / List / Kill / SendSignal / SendStdin / CloseStdin / StreamInput / ConnectToProcess
+├── command_handle.go             #   CommandHandle: Wait / IsCompleted / Disconnect / Kill
+├── input_handle.go               #   CommandInputHandle: the ordered input stream opened by StreamInput (Send / Close)
+├── pty.go                        #   Pty: Create / Connect / SendInput / StreamInput / Resize / Kill
 ├── filesystem.go                 #   Filesystem: List / Exists / GetInfo / MakeDir / Rename / Remove / Read / Write
+├── watch.go                      #   Filesystem.WatchDir: directory change events (WatchHandle / WatchOpts)
 ├── codeinterpreter.go            #   CodeInterpreter: RunCode / RunCodeStreaming / CreateContext / RemoveContext / ListContexts
 ├── codeinterpreter_types.go      #   Code Interpreter types: Execution / Result / Logs / Context / events
 └── envd/                         #   protobuf generated code
@@ -122,10 +125,13 @@ Operate in-container processes via `c.Commands`. Uses the envd `Process` gRPC se
 | Method                                                      | Description                                                                 |
 |-------------------------------------------------------------|-----------------------------------------------------------------------------|
 | `Run(ctx, cmd, opts...) (*CommandResult, error)`            | **Foreground**: run and wait for completion, returns stdout/stderr/exitCode |
-| `Start(ctx, cmd, opts...) (*CommandHandle, error)`          | **Background**: returns a handle, caller decides when to `Wait`             |
+| `Start(ctx, cmd, opts...) (*CommandHandle, error)`          | **Background**: returns a handle; the output callbacks run without `Wait`  |
 | `List(ctx) ([]ProcessInfo, error)`                          | List all running processes                                                  |
 | `Kill(ctx, pid uint32) (bool, error)`                       | Send SIGKILL to PID; returns `false, nil` if not found                      |
-| `SendStdin(ctx, pid uint32, data string) error`             | Write data to a process's stdin                                             |
+| `SendSignal(ctx, pid uint32, signal process.Signal) (bool, error)` | Send a signal to PID (`process.Signal_SIGNAL_SIGTERM`, ...); returns `false, nil` if not found |
+| `SendStdin(ctx, pid uint32, data string) error`             | Write data to a process's stdin (one request per call)                     |
+| `CloseStdin(ctx, pid uint32) error`                          | Close the process's stdin, signalling EOF. Requires envd support (see Differences below) |
+| `StreamInput(ctx, pid uint32, opts ...StreamInputOpts) *CommandInputHandle` | Open an ordered input stream to a process's stdin and start feeding it     |
 | `ConnectToProcess(ctx, pid uint32, opts ...ConnectOpts) (*CommandHandle, error)` | Reconnect to a running process, subscribe to output (per-call options) |
 
 ### `RunOpts` Fields
@@ -136,11 +142,12 @@ Envs       map[string]string // Process environment variables
 Cwd        string            // Working directory
 User       string            // Run as this user (must exist in the image, must not contain ':'); applies to Run/Start only; empty = default (root)
 Shell      string            // Shell program (default /bin/bash via `-l -c <cmd>`; set /bin/sh etc. when bash is unavailable)
-Stdin      bool // Allow writing via SendStdin
+Stdin      bool // Allow writing to stdin (SendStdin, StreamInput, CloseStdin)
+Tag        string // Label of the command; reported back by List (ProcessInfo.Tag). Empty leaves it untagged
 RequestTimeout time.Duration // Time limit for waiting the command to start; once the command starts it is disarmed and does not limit the rest of the run. Zero = client default (60s); Go has no disable value — to relax the wait set it large (Java: requestTimeoutMs(0) disables the wait)
 Timeout    time.Duration // Whole-stream time limit (start request to end event). Zero = no limit (the official E2B SDK defaults to 60s; set it explicitly if wanted). On timeout the stream fails; the process keeps running
-OnStdout   func (string) // Streaming stdout callback (foreground)
-OnStderr   func (string) // Streaming stderr callback (foreground)
+OnStdout   func (string) // stdout callback, invoked as each chunk arrives (Run and Start alike, without Wait)
+OnStderr   func (string) // stderr callback, invoked as each chunk arrives (Run and Start alike, without Wait)
 }
 ```
 
@@ -154,6 +161,8 @@ OnStderr   func (string) // Streaming stderr callback (foreground)
 type ConnectOpts struct {
 RequestTimeout time.Duration // Time limit for waiting the connect start event; disarmed once it arrives. Zero = client default (60s); Go has no disable value (Java: requestTimeoutMs(0) disables the wait)
 Timeout        time.Duration // Whole connect-stream time limit (connect request to end event). Zero = no limit. On timeout the stream fails; the process keeps running
+OnStdout       func (string) // stdout callback, invoked as each chunk arrives (output produced before the connect is not replayed)
+OnStderr       func (string) // stderr callback, invoked as each chunk arrives
 }
 
 // Pass as optional trailing arguments: c.Commands.ConnectToProcess(ctx, pid, runtime.ConnectOpts{Timeout: 30 * time.Second})
@@ -166,9 +175,17 @@ Returned by `Start` / `ConnectToProcess` for interaction or waiting:
 | Method                                             | Description                                                  |
 |----------------------------------------------------|--------------------------------------------------------------|
 | `Pid() uint32`                                     | Returns the process PID                                      |
-| `Wait(onStdout, onStderr) (*CommandResult, error)` | Block until exit; non-zero exit includes `*CommandExitError` |
+| `Wait() (*CommandResult, error)`                    | Block until the stream ends; non-zero exit includes `*CommandExitError`. May be called more than once |
+| `IsCompleted() bool`                                | Whether the end event was received; never blocks             |
 | `Disconnect()`                                     | Disconnect subscription but **do not kill** process          |
-| `Kill() bool`                                      | Kill the process                                             |
+| `Kill() bool`                                      | Kill the process (SIGKILL)                                   |
+
+The handle reads the output stream on a background goroutine from the moment it is created, like the official E2B
+SDK: the `RunOpts` / `ConnectOpts` callbacks are invoked as output arrives, and `Wait` only waits for the end and
+returns the accumulated result. `Wait` fails — with no result — when the stream was cut before the end event:
+after `Disconnect`
+(`command stream disconnected; the process may still be running in the sandbox`), on `Timeout`
+(`timed out ... (RunOpts.Timeout; ...)`), or on a stream error. `IsCompleted` stays `false` in all of these cases.
 
 ### `CommandResult` / `CommandExitError`
 
@@ -215,13 +232,13 @@ h.Disconnect()
 // Later, from a NEW client process bound to the same sandbox: re-attach by
 // pid (persist the pid outside the process yourself) and wait for the end.
 h2, _ := c.Commands.ConnectToProcess(ctx, pid)
-res, _ := h2.Wait(nil, nil)
+res, _ := h2.Wait()
 ```
 
 Lifecycle notes:
 
 - `Disconnect`, a timeout, or a dropped connection only cut the output stream — the process keeps running in the sandbox. Killing is always an explicit operation (`CommandHandle.Kill` / `Commands.Kill`).
-- `Wait` releases the output stream when it returns — on completion and on error alike; `Disconnect` is only needed to stop reading before the command ends.
+- `Wait` returns when the stream ends and only waits: the output callbacks are invoked from the handle's background reader, without `Wait`. A blocked `Wait` fails once `Disconnect`, a timeout or a stream failure cuts the stream; `Disconnect` is only needed to stop reading before the command ends.
 - A non-zero exit code makes `Wait` return `*CommandExitError` alongside the result.
 - Streaming stdout/stderr is delivered only to the connection that started the command; a reconnect receives no historical output. Redirect the command's output to a file and read it back with `Files.Read` after reconnecting.
 - To reconnect from a new client process, the sandboxID and pid must be persisted outside the process (file/DB); without them the command cannot be attached to again.
@@ -251,6 +268,128 @@ fmt.Println("pid =", h.Pid())
 h.Kill()
 ```
 
+### Input Streams, Signals and Closing stdin
+
+`SendStdin` sends one piece of input per request. For an interactive command, open one ordered input stream with
+`StreamInput` and write to it through the returned `*CommandInputHandle`, like the official
+`sandbox.commands.streamInput(pid)`:
+
+```go
+h, _ := c.Commands.Start(ctx, "cat", runtime.RunOpts{Stdin: true})
+
+in := c.Commands.StreamInput(ctx, h.Pid()) // optional: StreamInputOpts{Timeout: ...}
+in.Send([]byte("hello ")) // only queues the input, in call order
+in.Send([]byte("world\n"))
+err := in.Close()         // ends the stream and waits for the runtime to acknowledge it
+
+// Send a signal to a running process (the same "not found" result as Kill: false, nil)
+sent, _ := c.Commands.SendSignal(ctx, h.Pid(), process.Signal_SIGNAL_SIGTERM)
+
+// Signal EOF to a process started with Stdin: true. Requires envd support (see Differences below).
+// The official SDK has this call on the command handle; here it sits next to SendStdin, which
+// also addresses the process by PID.
+err = c.Commands.CloseStdin(ctx, h.Pid())
+```
+
+- `Send` returns the stream's failure once the stream failed, and an error once the handle is closed or its stream
+  has ended. The bytes are copied, so the slice may be reused right after `Send`.
+- `Close` may be called more than once and returns the same result. **Ending the stream does not signal EOF to the
+  process**: `cat` keeps running until `CloseStdin` closes its stdin, or until it is killed. The context passed to
+  `StreamInput` also bounds the stream: canceling it fails the stream.
+- `StreamInputOpts.Timeout` bounds the whole input stream. Zero applies the default of 60s like the official SDK,
+  a negative value disables the limit. While the stream is idle the client sends keepalives.
+- `ProcessInfo.Tag` carries the `RunOpts.Tag` given at start, so a command can be told apart in `List`.
+- `RunOpts.Stdin` must be true for the process to read the input.
+
+---
+
+## PTY (Pseudo-Terminal)
+
+`c.Pty` runs an interactive shell in a pseudo-terminal, like the official `sandbox.pty.create` / `sandbox.pty.connect`. A PTY
+has its own input methods and its own output callback: its output is one stream of bytes, delivered to `OnData` —
+it is not command output, so it goes neither to the stdout callbacks nor to the `Wait` result.
+
+### Methods
+
+| Method                                                                 | Description                                                            |
+|------------------------------------------------------------------------|------------------------------------------------------------------------|
+| `Create(ctx, opts PtyCreateOpts) (*CommandHandle, error)`               | Start an interactive login shell (`/bin/bash -i -l`) in a new PTY       |
+| `Connect(ctx, pid uint32, opts ...PtyConnectOpts) (*CommandHandle, error)` | Connect to a running PTY by PID (listed by `Commands.List`)         |
+| `SendInput(ctx, pid uint32, data []byte) error`                         | Send input to the PTY (one request per call)                           |
+| `StreamInput(ctx, pid uint32, opts ...StreamInputOpts) *CommandInputHandle` | Open an ordered input stream to the PTY (same handle as for stdin) |
+| `Resize(ctx, pid uint32, cols, rows uint16) error`                      | Resize the terminal                                                      |
+| `Kill(ctx, pid uint32) (bool, error)`                                   | Kill the PTY with SIGKILL; returns `false, nil` if not found            |
+
+```go
+type PtyCreateOpts struct {
+Cols, Rows uint16     // Size of the terminal (required)
+OnData      func([]byte) // Receives the PTY's output as it arrives; without it the output is dropped
+Timeout     time.Duration // Limit on the output stream. Zero = default 60s (as the official SDK); negative = no limit
+RequestTimeout time.Duration // Limit on the wait for the PTY to start; zero = client default (60s)
+User        string      // Run the shell as this user (same rules as RunOpts.User)
+Envs        map[string]string // Environment; TERM, LANG and LC_ALL default to xterm-256color and C.UTF-8
+Cwd         string      // Working directory; empty = the user's home directory
+}
+
+type PtyConnectOpts struct {
+OnData      func([]byte) // Receives the PTY's output as it arrives
+Timeout     time.Duration // Same semantics as PtyCreateOpts.Timeout
+RequestTimeout time.Duration // Same semantics as PtyCreateOpts.RequestTimeout
+}
+```
+
+The returned `CommandHandle` is the handle of the shell process: `Pid`, `Wait` (until the shell exits),
+`IsCompleted`, `Disconnect` (stop receiving output, the shell keeps running) and `Kill`.
+
+### Example
+
+```go
+var out bytes.Buffer
+h, _ := c.Pty.Create(ctx, runtime.PtyCreateOpts{
+Cols:   80,
+Rows:   24,
+OnData: func(data []byte) { out.Write(data) },
+Timeout: 2 * time.Minute,
+})
+pid := h.Pid()
+
+c.Pty.SendInput(ctx, pid, []byte("echo hello\n"))
+c.Pty.Resize(ctx, pid, 120, 40)
+
+// Input through one ordered stream, instead of one request per piece of input
+in := c.Pty.StreamInput(ctx, pid)
+in.Send([]byte("echo more\n"))
+in.Close()
+
+h.Disconnect() // the shell keeps running
+h2, _ := c.Pty.Connect(ctx, pid, runtime.PtyConnectOpts{OnData: func(data []byte) { out.Write(data) }})
+h2.Kill()
+```
+
+---
+
+## Differences with the official E2B SDK
+
+The data-plane API follows the official E2B JS SDK. Where the two differ, or where a call behaves differently on
+Kruise Agents than on the E2B cloud:
+
+- **`CloseStdin` requires envd support.** On Kruise Agents, availability depends on whether the envd running in
+  the target sandbox implements the `CloseStdin` RPC. If it does not, the call fails without signalling EOF.
+  Ending an input stream with `CommandInputHandle.Close` does not signal EOF, regardless of RPC support.
+- **Time limits of the new streams default to 60 seconds.** `PtyCreateOpts.Timeout`, `PtyConnectOpts.Timeout`,
+  `StreamInputOpts.Timeout` and `WatchOpts.Timeout` follow the official default: zero applies 60s, a negative value
+  disables the limit (the official SDKs take 0 for "no limit"; in Go a zero `time.Duration` cannot be told apart
+  from an unset option). `RunOpts.Timeout` and `ConnectOpts.Timeout` keep their own rule: zero means no limit.
+- **`Keepalive-Ping-Interval` is sent on the new streams only**: PTY create/connect, the input streams and the
+  directory watch. The existing `run`, `start` and `connect` requests do not send it yet.
+- **`WatchDir` takes neither `include_entry` nor `allow_network_mounts`**; the official SDK's two options are not
+  supported.
+- **Compared with the official Python SDK:** its synchronous `send_input` takes a list of chunks in one call and
+  has no input stream object, and its synchronous `watch_dir` returns a handle to pull events from with
+  `get_new_events` instead of taking a callback. This SDK follows the JS SDK in both cases. Its `rename` returns an
+  empty file info instead of an error when the server returns none; here `Rename` and `GetInfo` fail with an error
+  in that case.
+
 ---
 
 ## Filesystem
@@ -273,6 +412,50 @@ the HTTP `/files` endpoint.
 | `ReadStream(ctx, path, user...) (io.ReadCloser, error)`             | Stream file content; caller must Close                      |
 | `Write(ctx, path, data []byte, user...) (*WriteInfo, error)`        | Write file content (binary); auto-creates parent dirs        |
 | `WriteText(ctx, path, content string, user...) (*WriteInfo, error)` | Write file content (text)                                    |
+| `WatchDir(ctx, path, onEvent, opts ...WatchOpts) (*WatchHandle, error)` | Watch a directory for changes and call `onEvent` for each one |
+
+`Rename` and `GetInfo` return an error when the server does not return the information of the file or directory,
+instead of an empty result.
+
+### Directory Watching
+
+`WatchDir` reports the changes of a directory to a callback, from a background goroutine, until the watch ends:
+
+```go
+exited := make(chan error, 1)
+watch, err := c.Files.WatchDir(ctx, "/tmp/work", func(e runtime.FilesystemEvent) {
+fmt.Printf("%s %s\n", e.Type, e.Name) // e.g. "create sub/b.txt"
+}, runtime.WatchOpts{
+Recursive: true,
+Timeout:   30 * time.Second, // zero = default 60s, negative = no limit
+OnExit:    func(err error) { exited <- err },
+})
+if err != nil { /* the watch could not be started */ }
+// ...
+watch.Stop() // OnExit is called once, with a nil error
+err = <-exited // the error that ended the watch: the timeout, a stream failure, nil after Stop
+```
+
+```go
+type FilesystemEvent struct {
+Name string             // Path of the changed entry, relative to the watched directory
+Type FilesystemEventType // FilesystemEventChmod, FilesystemEventCreate, FilesystemEventRemove, FilesystemEventRename or FilesystemEventWrite
+}
+
+type WatchOpts struct {
+Recursive      bool          // Also watch the subdirectories
+Timeout        time.Duration // Limit on the whole watch; zero = default 60s, negative = no limit
+RequestTimeout time.Duration // Limit on the wait for the watch to start; zero = client default, negative = only the context
+OnExit         func(error)   // Called exactly once when the watch has ended, with the error that ended it or nil
+}
+```
+
+- `WatchDir` returns once the runtime has confirmed the watch; events are delivered afterwards. Event kinds this
+  SDK does not know are skipped.
+- The watch ends when `WatchHandle.Stop` is called (`OnExit(nil)`), when `WatchOpts.Timeout` expires, when the
+  context passed to `WatchDir` is canceled or when the stream fails. Canceling the context passes its error to
+  `OnExit`.
+- `Stop` may be called more than once.
 
 ### Examples
 

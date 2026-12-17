@@ -1,5 +1,7 @@
 package io.openkruise.agents.client.runtime.commands;
 
+import com.google.protobuf.Message;
+import com.google.protobuf.MessageOrBuilder;
 import com.google.protobuf.util.JsonFormat;
 import io.openkruise.agents.client.runtime.EnvdMethods;
 import io.openkruise.agents.client.runtime.RuntimeConfig;
@@ -10,10 +12,10 @@ import io.openkruise.agents.client.runtime.utils.MessageStream;
 import okhttp3.Call;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
+import okhttp3.RequestBody;
 import okhttp3.Response;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.Reader;
 import java.net.HttpURLConnection;
 import java.util.ArrayList;
@@ -79,10 +81,12 @@ public class Commands {
         scheduler.setRemoveOnCancelPolicy(true);
         return scheduler;
     }
-    private final String sandboxID;
-    private final RuntimeConfig config;
-    private final OkHttpClient httpClient;
-    private final OkHttpClient streamingClient;
+    /** Sandbox ID, config and clients are shared with the package's Pty and
+     * CommandInputHandle, which issue their RPCs through this client. */
+    final String sandboxID;
+    final RuntimeConfig config;
+    final OkHttpClient httpClient;
+    final OkHttpClient streamingClient;
 
     public Commands(String sandboxID, RuntimeConfig config, OkHttpClient httpClient, OkHttpClient streamingClient) {
         this.sandboxID = Objects.requireNonNull(sandboxID, "sandboxID cannot be null");
@@ -127,6 +131,88 @@ public class Commands {
         );
     }
 
+    /** The scheduler shared by every request watchdog and stream timeout of
+     * this package (Commands, Pty, CommandInputHandle). Tasks only cancel an
+     * OkHttp Call, so the single daemon thread of REQUEST_WATCHDOG_SCHEDULER
+     * is enough. */
+    static ScheduledThreadPoolExecutor watchdogScheduler() {
+        return REQUEST_WATCHDOG_SCHEDULER;
+    }
+
+    /** The per-call limits of one output stream (Start or Connect), already
+     * resolved by the caller: timeoutMs is the overall limit armed on the
+     * call, null when none is; requestTimeoutMs is the limit for waiting for
+     * the start event, null to fall back to the client-level value. */
+    static final class StreamLimits {
+        final Long timeoutMs;
+        final String timeoutSource;
+        final Long requestTimeoutMs;
+        final String requestTimeoutSource;
+
+        StreamLimits(Long timeoutMs, String timeoutSource,
+                     Long requestTimeoutMs, String requestTimeoutSource) {
+            this.timeoutMs = timeoutMs;
+            this.timeoutSource = timeoutSource;
+            this.requestTimeoutMs = requestTimeoutMs;
+            this.requestTimeoutSource = requestTimeoutSource;
+        }
+    }
+
+    /** An output stream whose start event has been received: positioned on
+     * the event after it, ready for a CommandHandle to read. The caller takes
+     * ownership of the reader and the response. */
+    static final class OpenedStream {
+        final long pid;
+        final MessageStream<StartResponse> reader;
+        final Response response;
+        final Call call;
+        /** The overall timeout armed on the call, null when none is. */
+        final Long timeoutMs;
+
+        OpenedStream(long pid, MessageStream<StartResponse> reader, Response response,
+                     Call call, Long timeoutMs) {
+            this.pid = pid;
+            this.reader = reader;
+            this.response = response;
+            this.call = call;
+            this.timeoutMs = timeoutMs;
+        }
+    }
+
+    /** A request watchdog: cancels the call when the start (or connect) event
+     * does not arrive within the request timeout. Disarmed once the event
+     * arrived, so it never limits the rest of the stream. The flag is set
+     * before the cancel, so a caller observing a failed open can tell a
+     * request timeout from other failures (see openFailure). */
+    private static final class Watchdog {
+        final AtomicBoolean fired = new AtomicBoolean(false);
+        private ScheduledFuture<?> future;
+
+        private Watchdog() {
+        }
+
+        /** Arms the watchdog: zero (or negative) disables the wait — the
+         * official explicit request_timeout=0 semantics — so no limit is
+         * armed then. */
+        static Watchdog arm(Call call, long requestTimeoutMs) {
+            Watchdog watchdog = new Watchdog();
+            if (requestTimeoutMs <= 0) {
+                return watchdog;
+            }
+            watchdog.future = REQUEST_WATCHDOG_SCHEDULER.schedule(() -> {
+                watchdog.fired.set(true);
+                call.cancel();
+            }, requestTimeoutMs, TimeUnit.MILLISECONDS);
+            return watchdog;
+        }
+
+        void disarm() {
+            if (future != null) {
+                future.cancel(false);
+            }
+        }
+    }
+
     public CommandResult run(String cmd) {
         return run(cmd, new RunOptions());
     }
@@ -168,170 +254,280 @@ public class Commands {
             processConfig.putAllEnvs(options.getEnvs());
         }
 
-        StartRequest startReq = StartRequest.newBuilder()
+        StartRequest.Builder startReqBuilder = StartRequest.newBuilder()
             .setProcess(processConfig)
-            .setStdin(options.isStdin())
-            .build();
+            .setStdin(options.isStdin());
+        if (options.getTag() != null && !options.getTag().isEmpty()) {
+            startReqBuilder.setTag(options.getTag());
+        }
 
-        // Initiate request via Connect Protocol Server-Streaming.
-        // A per-request user overrides the Authorization header so envd runs
-        // the process as that user (Basic auth, empty password).
-        Map<String, String> extraHeaders = null;
-        if (options.getUser() != null && !options.getUser().isEmpty()) {
-            if (options.getUser().contains(":")) {
+        // Initiate request via Connect Protocol Server-Streaming. Null or a
+        // non-positive RunOptions.timeoutMs leaves the stream unbounded
+        // (the official SDK defaults to 60s; set it explicitly for that).
+        OpenedStream opened = openStartStream(startReqBuilder.build(), "start process", "start event", "Start",
+            new StreamLimits(armedTimeout(options.getTimeoutMs()), "RunOptions.timeoutMs",
+                options.getRequestTimeoutMs(), requestTimeoutSource(options.getRequestTimeoutMs(), "RunOptions")),
+            options.getUser(), null);
+        return newHandle(opened, options.getOnStdout(), options.getOnStderr(), null, "RunOptions.timeoutMs");
+    }
+
+    /** Names the source that actually armed the watchdog in timeout
+     * messages: the per-call option, or the client-level fallback. */
+    private static String requestTimeoutSource(Long requestTimeoutMs, String option) {
+        return requestTimeoutMs != null ? option + ".requestTimeoutMs" : "client-level request timeout";
+    }
+
+    /** The overall timeout to arm on a call: null when the option is unset
+     * or not positive, which both mean no limit on the existing options. */
+    private static Long armedTimeout(Long timeoutMs) {
+        return (timeoutMs != null && timeoutMs > 0) ? timeoutMs : null;
+    }
+
+    /** Builds a handle on an opened stream. The handle starts reading it in
+     * its constructor; when that fails, the stream is released here since
+     * no handle owns it. */
+    CommandHandle newHandle(OpenedStream opened, Consumer<String> onStdout, Consumer<String> onStderr,
+                            Consumer<byte[]> onPty, String timeoutSource) {
+        final long pid = opened.pid;
+        try {
+            // Pass the armed call timeout and the call's canceled state so
+            // waitForCompletion can attribute a stream cut by it to the
+            // timeout option (structural detection via isCanceled, not
+            // error-text matching).
+            return new CommandHandle(pid, opened.reader, opened.response,
+                () -> killOrThrow((int) pid),
+                opened.call::cancel, onStdout, onStderr, onPty,
+                opened.timeoutMs, timeoutSource, opened.call::isCanceled);
+        } catch (RuntimeException | Error e) {
+            try {
+                opened.reader.close();
+            } catch (IOException ignored) {
+                // Resource cleanup, ignore close exceptions
+            }
+            throw e;
+        }
+    }
+
+    /** The extra headers of a stream request: the per-request Authorization
+     * of a run-as-user override (Basic auth, empty password; a ':' would be
+     * split into a user:password pair), on top of the headers given by the
+     * caller (e.g. the keepalive header). Returns null when there is none. */
+    private static Map<String, String> streamHeaders(String user, Map<String, String> extraHeaders) {
+        Map<String, String> headers = (extraHeaders != null)
+            ? new HashMap<>(extraHeaders) : null;
+        if (user != null && !user.isEmpty()) {
+            if (user.contains(":")) {
                 throw new IllegalArgumentException(
-                    "Invalid user '" + options.getUser() + "': must not contain ':' "
+                    "Invalid user '" + user + "': must not contain ':' "
                     + "(Basic auth would split it into a user:password pair)");
             }
-            extraHeaders = new HashMap<>();
-            extraHeaders.put("Authorization", RuntimeConfig.authHeaderForUser(options.getUser()));
+            if (headers == null) {
+                headers = new HashMap<>();
+            }
+            headers.put("Authorization", RuntimeConfig.authHeaderForUser(user));
         }
-        Request httpRequest = config.buildStreamingRequest(EnvdMethods.PROCESS_SERVICE, EnvdMethods.PROCESS_START, startReq, sandboxID, extraHeaders);
+        return headers;
+    }
+
+    /** The headers asking the runtime to send keepalives on a long-lived
+     * stream, so that an idle stream is not dropped by a proxy in between. */
+    static Map<String, String> keepaliveHeaders() {
+        Map<String, String> headers = new HashMap<>();
+        headers.put(RuntimeConfig.KEEPALIVE_PING_INTERVAL_HEADER, RuntimeConfig.KEEPALIVE_PING_INTERVAL_HEADER_VALUE);
+        return headers;
+    }
+
+    /** Opens a Start stream for startReq and waits for its start event. The
+     * per-call limits are those of StreamLimits (the official E2B request
+     * timeout bounds opening the stream — the wait for the start event —
+     * and is disarmed once the event arrived; timeoutMs bounds the whole
+     * call). action names the operation in failure messages ("start
+     * process", "create PTY"), event the event waited for, label the
+     * operation in HTTP failure messages ("Start", "PTY create"). */
+    OpenedStream openStartStream(StartRequest startReq, String action, String event, String label,
+                                 StreamLimits limits, String user, Map<String, String> extraHeaders) {
+        Request httpRequest = config.buildStreamingRequest(EnvdMethods.PROCESS_SERVICE, EnvdMethods.PROCESS_START,
+            startReq, sandboxID, streamHeaders(user, extraHeaders));
         Call call = streamingClient.newCall(httpRequest);
-        // Overall command timeout (RunOptions.timeoutMs): bounds the whole
-        // call — connect handshake, start event and output streaming until
-        // the end event (official E2B timeout semantics). Null or unset means
-        // no limit: the official SDK defaults to 60s, while unset keeps the
-        // stream unbounded here — set it explicitly if you want the official
-        // default. On timeout OkHttp cancels the call and waitForCompletion
-        // fails, while the process keeps running in the sandbox.
-        if (options.getTimeoutMs() != null && options.getTimeoutMs() > 0) {
-            call.timeout().timeout(options.getTimeoutMs(), TimeUnit.MILLISECONDS);
+        if (limits.timeoutMs != null) {
+            call.timeout().timeout(limits.timeoutMs, TimeUnit.MILLISECONDS);
         }
-        long requestTimeoutMs = options.getRequestTimeoutMs() != null
-            ? options.getRequestTimeoutMs()
-            : config.getRequestTimeoutMs();
-        // Names the source that actually armed the watchdog in timeout
-        // messages: the per-call option, or the client-level fallback.
-        String requestTimeoutSource = options.getRequestTimeoutMs() != null
-            ? "RunOptions.requestTimeoutMs"
-            : "client-level request timeout";
         // Arm the watchdog before the blocking call: execute() waits for the
         // response headers, so the watchdog must already be running to bound
-        // that wait. Official E2B semantics: request_timeout bounds opening
-        // the stream (the wait for the start event); once the start event
-        // arrives the watchdog is disarmed and the rest of the stream is not
-        // bounded by it. Zero (or negative) disables the wait — the official
-        // explicit "request_timeout=0" semantics: the stream then blocks
-        // until the start event arrives with no SDK-side bound. On timeout
-        // the stream fails while the process keeps running in the sandbox.
-        AtomicBoolean watchdogFired = new AtomicBoolean(false);
-        // Inherent narrow race (mirror of the Go-side note in commands.go):
-        // when the watchdog fires in the same instant the start event
-        // arrives, the call is already canceled while runBackground still
-        // returns a handle — waitForCompletion() then fails with a stream
-        // error instead of a timeout message, and when timeoutMs is also
-        // set, the structural isCallTimeout detection attributes it to
-        // RunOptions.timeoutMs. The window is microseconds, nothing leaks;
-        // accepted.
-        ScheduledFuture<?> requestWatchdog = requestTimeoutMs > 0
-            ? REQUEST_WATCHDOG_SCHEDULER.schedule(() -> {
-                watchdogFired.set(true);
-                call.cancel();
-            }, requestTimeoutMs, TimeUnit.MILLISECONDS)
-            : null;
+        // that wait.
+        Watchdog watchdog = Watchdog.arm(call, requestTimeoutMs(limits));
 
         Response response;
         try {
             // noinspection WithSSRFCheckingInspection
             response = call.execute();
         } catch (IOException e) {
-            if (requestWatchdog != null) {
-                requestWatchdog.cancel(false);
-            }
-            if (watchdogFired.get()) {
-                throw new SandboxException("Timed out after " + requestTimeoutMs
-                    + "ms waiting for the start event (" + requestTimeoutSource + ";"
-                    + " the process may still be running in the sandbox)", e);
-            }
-            // Mirror of Go's overallTimedOut attribution: when the overall
-            // RunOptions.timeoutMs deadline expires before the start event,
-            // OkHttp cancels the call and execute() throws. Nothing else can
-            // cancel the call at this point (the handle does not exist yet,
-            // and the request watchdog is checked above), so the canceled
-            // state uniquely identifies the overall timeout.
-            if (options.getTimeoutMs() != null && options.getTimeoutMs() > 0 && call.isCanceled()) {
-                throw new SandboxException("Timed out after " + options.getTimeoutMs()
-                    + "ms (RunOptions.timeoutMs; the process may still be running in the sandbox)", e);
-            }
-            throw new SandboxException("Failed to start process", e);
+            watchdog.disarm();
+            throw openFailure(e, watchdog, limits, call, action, event);
         }
         if (!response.isSuccessful()) {
-            if (requestWatchdog != null) {
-                requestWatchdog.cancel(false);
-            }
-            String msg = "Start HTTP request failed: " + response.code() + " " + response.message();
+            watchdog.disarm();
+            String msg = label + " HTTP request failed: " + response.code() + " " + response.message();
             response.close();
             throw new SandboxException(msg);
         }
 
         // Parse Connect Protocol frames from response stream
-        InputStream responseStream = response.body().byteStream();
         ConnectStreamReader<StartResponse> streamReader =
-            new ConnectStreamReader<>(responseStream, StartResponse.parser());
-
-        long pid;
-        boolean startEventConfirmed = false;
+            new ConnectStreamReader<>(response.body().byteStream(), StartResponse.parser());
+        boolean handedOff = false;
         try {
             if (!streamReader.hasNext()) {
                 String trailerError = streamReader.getTrailerError();
-                if (watchdogFired.get()) {
+                if (watchdog.fired.get()) {
                     // hasNext() stashed the IOException raised when the
                     // watchdog canceled the call, so keep it as the cause.
-                    throw new SandboxException("Timed out after " + requestTimeoutMs
-                        + "ms waiting for the start event (" + requestTimeoutSource + ";"
-                        + " the process may still be running in the sandbox)",
-                        streamReader.getLastError());
+                    throw new SandboxException(requestTimeoutMessage(limits, event), streamReader.getLastError());
                 }
                 if (trailerError != null) {
-                    throw new SandboxException("Failed to start process: " + trailerError);
+                    throw new SandboxException("Failed to " + action + ": " + trailerError);
                 }
-                throw new SandboxException("Failed to start process: no response from server");
+                throw new SandboxException("Failed to " + action + ": no response from server");
             }
 
             StartResponse firstEvent = streamReader.next();
             if (!firstEvent.hasEvent() || !firstEvent.getEvent().hasStart()) {
-                throw new SandboxException("Failed to start process: invalid response from server");
+                throw new SandboxException("Failed to " + action + ": invalid response from server");
             }
 
-            pid = firstEvent.getEvent().getStart().getPid();
+            long pid = firstEvent.getEvent().getStart().getPid();
             if (pid <= 0) {
-                throw new SandboxException("Failed to start process: invalid PID received");
+                throw new SandboxException("Failed to " + action + ": invalid PID received");
             }
-            // Ownership handoff: once startEventConfirmed is set the finally
-            // block no longer closes the stream — the handle constructed
-            // below takes it over. The CommandHandle constructor is plain
-            // field assignment (pid is validated positive above), so nothing
-            // can throw between the handoff and the return; keep that
-            // invariant if the constructor ever grows.
-            startEventConfirmed = true;
+            // Ownership handoff: once handedOff is set the finally block no
+            // longer closes the stream — the handle the caller builds from
+            // the returned OpenedStream takes it over.
+            OpenedStream opened = new OpenedStream(pid, streamReader, response, call, limits.timeoutMs);
+            handedOff = true;
+            return opened;
         } finally {
             // Close exactly once on every failure path — including an
             // unexpected exception escaping the block above; on success the
-            // handle takes ownership of the stream and response. Also disarm
-            // the request watchdog so it never fires mid-stream (null when
-            // the wait was disabled, requestTimeoutMs <= 0).
-            if (!startEventConfirmed) {
+            // caller takes ownership of the stream and response. Also disarm
+            // the request watchdog so it never fires mid-stream.
+            if (!handedOff) {
                 streamReader.close();
                 response.close();
             }
-            if (requestWatchdog != null) {
-                requestWatchdog.cancel(false);
-            }
+            watchdog.disarm();
+        }
+    }
+
+    /** Opens a Connect stream to a running process and waits for its start
+     * event; see openStartStream for the other parameters. */
+    OpenedStream openConnectStream(int pid, String action, String event, String label,
+                                   StreamLimits limits, Map<String, String> extraHeaders) {
+        ConnectRequest connectReq = ConnectRequest.newBuilder()
+            .setProcess(ProcessSelector.newBuilder().setPid(pid).build())
+            .build();
+
+        // Initiate request via Connect Protocol Server-Streaming
+        Request httpRequest = config.buildStreamingRequest(EnvdMethods.PROCESS_SERVICE, EnvdMethods.PROCESS_CONNECT,
+            connectReq, sandboxID, extraHeaders);
+        Call call = streamingClient.newCall(httpRequest);
+        if (limits.timeoutMs != null) {
+            call.timeout().timeout(limits.timeoutMs, TimeUnit.MILLISECONDS);
+        }
+        Watchdog watchdog = Watchdog.arm(call, requestTimeoutMs(limits));
+
+        Response response;
+        try {
+            // noinspection WithSSRFCheckingInspection
+            response = call.execute();
+        } catch (IOException e) {
+            watchdog.disarm();
+            throw openFailure(e, watchdog, limits, call, action, event);
+        }
+        if (!response.isSuccessful()) {
+            watchdog.disarm();
+            String msg = label + " HTTP request failed: " + response.code() + " " + response.message();
+            response.close();
+            throw new SandboxException(msg);
         }
 
-        CommandHandle handle = new CommandHandle(pid, streamReader, response,
-            () -> killOrThrow((int) pid),
-            call::cancel, options.getOnStdout(), options.getOnStderr());
-        // Pass the armed call timeout and the call's canceled state so
-        // waitForCompletion can attribute a stream cut by it to
-        // RunOptions.timeoutMs (structural detection via isCanceled,
-        // not error-text matching). Ownership transfers to the caller via
-        // the return below; the handle stays open as the caller's
-        // AutoCloseable.
-        handle.withTimeoutMs(options.getTimeoutMs(), "RunOptions.timeoutMs");
-        handle.withCallCanceled(call::isCanceled);
-        return handle;
+        // Parse Connect Protocol frames from response stream. Connect
+        // returns ConnectResponse, adapted to StartResponse for the handle.
+        ConnectStreamReader<ConnectResponse> connectReader =
+            new ConnectStreamReader<>(response.body().byteStream(), ConnectResponse.parser());
+        boolean handedOff = false;
+        try {
+            if (!connectReader.hasNext()) {
+                if (watchdog.fired.get()) {
+                    throw new SandboxException(requestTimeoutMessage(limits, event), connectReader.getLastError());
+                }
+                // Surface a server error delivered in the end-of-stream
+                // trailer instead of the generic "no response from server".
+                String trailerError = connectReader.getTrailerError();
+                if (trailerError != null) {
+                    throw new SandboxException("Failed to " + action + ": " + trailerError);
+                }
+                throw new SandboxException("Failed to " + action + ": no response from server");
+            }
+
+            ConnectResponse firstResponse = connectReader.next();
+            if (!firstResponse.hasEvent() || !firstResponse.getEvent().hasStart()) {
+                throw new SandboxException("Failed to " + action + ": invalid response from server");
+            }
+
+            long connectedPid = firstResponse.getEvent().getStart().getPid();
+            if (connectedPid != pid) {
+                throw new SandboxException(
+                    "Failed to " + action + ": PID mismatch, expected " + pid + " but got " + connectedPid);
+            }
+
+            // Ownership handoff: once handedOff is set the finally block no
+            // longer closes the stream — the handle the caller builds from
+            // the returned OpenedStream takes it over.
+            OpenedStream opened = new OpenedStream(connectedPid, new ConnectResponseAdapter(connectReader, response),
+                response, call, limits.timeoutMs);
+            handedOff = true;
+            return opened;
+        } finally {
+            if (!handedOff) {
+                connectReader.close();
+                response.close();
+            }
+            watchdog.disarm();
+        }
+    }
+
+    /** The effective limit for waiting for the start event, resolved against
+     * this client's level: the per-call option when set, else the client-level
+     * request timeout. */
+    private long requestTimeoutMs(StreamLimits limits) {
+        return limits.requestTimeoutMs != null ? limits.requestTimeoutMs : config.getRequestTimeoutMs();
+    }
+
+    /** The failure of an open whose call ended before the start event: the
+     * request timeout when its watchdog fired, else the overall timeout when
+     * that is what canceled the call, else the stream error itself. */
+    private SandboxException openFailure(IOException e, Watchdog watchdog, StreamLimits limits,
+                                         Call call, String action, String event) {
+        if (watchdog.fired.get()) {
+            return new SandboxException(requestTimeoutMessage(limits, event), e);
+        }
+        // When the overall timeout deadline expires before the start event,
+        // OkHttp cancels the call and execute() throws. Nothing else can
+        // cancel the call at this point (the handle does not exist yet, and
+        // the request watchdog is checked above), so the canceled state
+        // uniquely identifies the overall timeout.
+        if (limits.timeoutMs != null && call.isCanceled()) {
+            return new SandboxException("Timed out after " + limits.timeoutMs
+                + "ms (" + limits.timeoutSource + "; the process may still be running in the sandbox)", e);
+        }
+        return new SandboxException("Failed to " + action, e);
+    }
+
+    /** Names the source that actually armed the watchdog: the per-call
+     * option, or the client-level fallback. */
+    private String requestTimeoutMessage(StreamLimits limits, String event) {
+        return "Timed out after " + requestTimeoutMs(limits) + "ms waiting for the " + event + " ("
+            + limits.requestTimeoutSource + "; the process may still be running in the sandbox)";
     }
 
     public void sendInput(int pid, String data) {
@@ -370,7 +566,7 @@ public class Commands {
      * claim back and lets the kill be retried — the same real
      * outcome the Go handleKill reports with its boolean. Called lazily
      * when the handle's kill() runs, never at construction time. */
-    private void killOrThrow(int pid) {
+    void killOrThrow(int pid) {
         if (!kill(pid)) {
             throw new IllegalStateException(
                 "Process " + pid + " not found; no signal was sent");
@@ -421,6 +617,91 @@ public class Commands {
         }
     }
 
+    /**
+     * Opens an ordered, long-lived input stream to a command's stdin and
+     * starts feeding it right away, with the default limits. Input is
+     * delivered in send order, unlike {@link #sendInput(int, String)} whose
+     * every call is a separate request.
+     *
+     * @param pid PID of the process, started with {@link RunOptions#stdin(boolean)}
+     */
+    public CommandInputHandle streamInput(int pid) {
+        return streamInput(pid, null);
+    }
+
+    /**
+     * Opens an ordered, long-lived input stream to a command's stdin and
+     * starts feeding it right away; see {@link #streamInput(int)}.
+     *
+     * @param pid     PID of the process, started with {@link RunOptions#stdin(boolean)}
+     * @param options per-call limits; null uses the defaults
+     */
+    public CommandInputHandle streamInput(int pid, StreamInputOpts options) {
+        validatePid(pid);
+        return new CommandInputHandle(this, pid, false, options != null ? options : new StreamInputOpts());
+    }
+
+    /** Options for an input stream ({@link #streamInput(int, StreamInputOpts)}
+     * and {@link Pty#streamInput(int, StreamInputOpts)}). */
+    public static class StreamInputOpts {
+        private Long timeoutMs;
+
+        /**
+         * Sets the time limit in milliseconds of the input stream, from the
+         * moment it is opened. Once it expires the stream fails, and the next
+         * send or close reports the error. Unset uses the default of 60
+         * seconds, like the official E2B SDK; zero means no limit.
+         */
+        public StreamInputOpts timeoutMs(long timeoutMs) {
+            if (timeoutMs < 0) {
+                throw new IllegalArgumentException("Timeout must not be negative (zero means no limit)");
+            }
+            this.timeoutMs = timeoutMs;
+            return this;
+        }
+
+        public Long getTimeoutMs() {
+            return timeoutMs;
+        }
+    }
+
+    /**
+     * Builds a Connect Protocol client-streaming request (StreamInput) with
+     * the given body, which writes the enveloped frames itself, and the
+     * extra headers applied on top of the sandbox headers.
+     */
+    Request buildClientStreamingRequest(String methodName, RequestBody body, Map<String, String> extraHeaders) {
+        String url = String.format("%s/%s/%s", config.getSandboxURL(sandboxID), EnvdMethods.PROCESS_SERVICE, methodName);
+        Request.Builder reqBuilder = new Request.Builder()
+            .url(url)
+            .post(body)
+            .addHeader("Connect-Protocol-Version", "1");
+        Map<String, String> headers = config.getSandboxHeaders(sandboxID);
+        if (extraHeaders != null) {
+            headers.putAll(extraHeaders);
+        }
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            reqBuilder.addHeader(entry.getKey(), entry.getValue());
+        }
+        return reqBuilder.build();
+    }
+
+    /** Issues a unary call as HTTP/JSON and wraps a failure in a
+     * RuntimeException, like the other unary methods of this class. */
+    void post(MessageOrBuilder message, String methodName, String action) {
+        try {
+            Request request = config.buildHttpRequest(EnvdMethods.PROCESS_SERVICE, methodName, message, sandboxID);
+            try (Response response = httpClient.newCall(request).execute()) {
+                if (!response.isSuccessful()) {
+                    throw new IOException(methodName + " HTTP request failed: "
+                        + response.code() + " " + response.message());
+                }
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to " + action, e);
+        }
+    }
+
     public CommandHandle connect(int pid) {
         return connect(pid, null);
     }
@@ -441,169 +722,20 @@ public class Commands {
             options = new ConnectOptions();
         }
 
-        ConnectRequest connectReq = ConnectRequest.newBuilder()
-            .setProcess(ProcessSelector.newBuilder().setPid(pid).build())
-            .build();
-
-        // Initiate request via Connect Protocol Server-Streaming
-        Request httpRequest = config.buildStreamingRequest(EnvdMethods.PROCESS_SERVICE, EnvdMethods.PROCESS_CONNECT, connectReq, sandboxID);
-        // Keep the Call reference so the returned handle can cancel the
-        // stream without killing the process (CommandHandle.disconnect()).
-        Call call = streamingClient.newCall(httpRequest);
         // Overall connect-stream timeout (ConnectOptions.timeoutMs): bounds
         // the whole call — connect handshake, start event and output
         // streaming until the end event (official E2B connect timeout
-        // semantics; previously this path had no overall limit at all).
-        // Null or unset means no limit; on timeout OkHttp cancels the call
-        // and waitForCompletion fails, while the process keeps running.
-        if (options.getTimeoutMs() != null && options.getTimeoutMs() > 0) {
-            call.timeout().timeout(options.getTimeoutMs(), TimeUnit.MILLISECONDS);
-        }
-        // Arm the request-timeout watchdog like the Start path (and the Go
-        // ConnectToProcess): streamingClient has no read timeout, so
-        // without this a server that accepts the connection but never
-        // answers would block call.execute()/the first frame read forever
-        // — with no handle returned yet for the caller to disconnect.
-        // Official semantics: the request timeout bounds opening the stream
-        // (the wait for the start event); ConnectOptions.requestTimeoutMs
-        // overrides the client-level value per call. Zero (or negative)
-        // disables the wait, matching requestTimeoutMs(0).
-        long requestTimeoutMs = options.getRequestTimeoutMs() != null
-            ? options.getRequestTimeoutMs()
-            : config.getRequestTimeoutMs();
-        // Names the source that actually armed the watchdog in timeout
-        // messages: the per-call option, or the client-level fallback.
-        String requestTimeoutSource = options.getRequestTimeoutMs() != null
-            ? "ConnectOptions.requestTimeoutMs"
-            : "client-level request timeout";
-        AtomicBoolean watchdogFired = new AtomicBoolean(false);
-        // Timeout message shared by both watchdog checks below (Go side
-        // keeps the same text in its watchdogTimedOut closure).
-        java.util.function.Supplier<String> watchdogTimeoutMessage = () -> "Timed out after " + requestTimeoutMs
-            + "ms waiting for the connect event (" + requestTimeoutSource + ";"
-            + " the process may still be running in the sandbox)";
-        ScheduledFuture<?> requestWatchdog = requestTimeoutMs > 0
-            ? REQUEST_WATCHDOG_SCHEDULER.schedule(() -> {
-                watchdogFired.set(true);
-                call.cancel();
-            }, requestTimeoutMs, TimeUnit.MILLISECONDS)
-            : null;
-
-        Response response;
-        try {
-            // noinspection WithSSRFCheckingInspection
-            response = call.execute();
-        } catch (IOException e) {
-            if (requestWatchdog != null) {
-                requestWatchdog.cancel(false);
-            }
-            if (watchdogFired.get()) {
-                throw new SandboxException(watchdogTimeoutMessage.get(), e);
-            }
-            // Mirror of the start-path attribution: when the overall
-            // ConnectOptions.timeoutMs deadline expires before the start
-            // event, OkHttp cancels the call and execute() throws. Nothing
-            // else can cancel the call at this point (the handle does not
-            // exist yet, and the request watchdog is checked above), so the
-            // canceled state uniquely identifies the overall timeout.
-            if (options.getTimeoutMs() != null && options.getTimeoutMs() > 0 && call.isCanceled()) {
-                throw new SandboxException("Timed out after " + options.getTimeoutMs()
-                    + "ms (ConnectOptions.timeoutMs; the process may still be running in the sandbox)", e);
-            }
-            throw new SandboxException("Failed to connect to process", e);
-        }
-        if (!response.isSuccessful()) {
-            if (requestWatchdog != null) {
-                requestWatchdog.cancel(false);
-            }
-            String msg = "Connect HTTP request failed: " + response.code() + " " + response.message();
-            response.close();
-            throw new SandboxException(msg);
-        }
-
-        // Parse Connect Protocol frames from response stream
-        // Connect method returns ConnectResponse, needs to be converted to StartResponse format
-        InputStream responseStream = response.body().byteStream();
-        ConnectStreamReader<ConnectResponse> connectReader =
-            new ConnectStreamReader<>(responseStream, ConnectResponse.parser());
-
-        boolean startEventConfirmed = false;
-        try {
-            if (!connectReader.hasNext()) {
-                if (watchdogFired.get()) {
-                    // Same as the start path: keep the IOException stashed by
-                    // hasNext() when the watchdog canceled the call.
-                    throw new SandboxException(watchdogTimeoutMessage.get(),
-                        connectReader.getLastError());
-                }
-                // Same as the start path: surface a server error delivered
-                // in the end-of-stream trailer instead of the generic
-                // "no response from server" (the Go side reads no trailer
-                // on either path — Java-only fidelity, no divergence).
-                String trailerError = connectReader.getTrailerError();
-                if (trailerError != null) {
-                    throw new SandboxException("Failed to connect to process: " + trailerError);
-                }
-                throw new SandboxException("Failed to connect to process: no response from server");
-            }
-
-            ConnectResponse firstResponse = connectReader.next();
-            if (!firstResponse.hasEvent()) {
-                throw new SandboxException("Failed to connect to process: invalid response from server");
-            }
-
-            ProcessEvent event = firstResponse.getEvent();
-            if (!event.hasStart()) {
-                throw new SandboxException("Failed to connect to process: expected start event");
-            }
-
-            long connectedPid = event.getStart().getPid();
-            if (connectedPid != pid) {
-                throw new SandboxException(
-                    "Failed to connect to process: PID mismatch, expected " + pid + " but got " + connectedPid);
-            }
-
-            // Ownership handoff: once startEventConfirmed is set the finally
-            // block no longer closes the stream — the handle constructed
-            // below takes it over. Both the adapter and the CommandHandle
-            // constructor are plain field assignment (pid is validated
-            // above), so nothing can throw between the handoff and the
-            // return; keep that invariant if either ever grows.
-            startEventConfirmed = true;
-
-            // Adapt ConnectResponse stream to StartResponse stream
-            MessageStream<StartResponse> adaptedReader =
-                new ConnectResponseAdapter(connectReader, response);
-
-            CommandHandle handle = new CommandHandle(pid, adaptedReader, response,
-                () -> killOrThrow(pid),
-                call::cancel, null, null);
-            // Pass the armed call timeout and the call's canceled state
-            // so waitForCompletion can attribute a stream cut by it to
-            // ConnectOptions.timeoutMs (structural detection via
-            // isCanceled, not error-text matching). Ownership transfers
-            // to the caller via the return below; the handle stays open
-            // as the caller's AutoCloseable.
-            handle.withTimeoutMs(options.getTimeoutMs(), "ConnectOptions.timeoutMs");
-            handle.withCallCanceled(call::isCanceled);
-            return handle;
-        } finally {
-            // Close exactly once on every failure path — including an
-            // unexpected exception escaping the block above; on success the
-            // handle takes ownership of the stream and response. Also disarm
-            // the request watchdog so it never fires mid-stream (null when
-            // the wait was disabled, requestTimeoutMs <= 0).
-            if (!startEventConfirmed) {
-                connectReader.close();
-                response.close();
-            }
-            if (requestWatchdog != null) {
-                requestWatchdog.cancel(false);
-            }
-        }
+        // semantics). Null or a non-positive value leaves the stream
+        // unbounded; on timeout OkHttp cancels the call and
+        // waitForCompletion fails, while the process keeps running.
+        OpenedStream opened = openConnectStream(pid, "connect to process", "connect event", "Connect",
+            new StreamLimits(armedTimeout(options.getTimeoutMs()), "ConnectOptions.timeoutMs",
+                options.getRequestTimeoutMs(), requestTimeoutSource(options.getRequestTimeoutMs(), "ConnectOptions")),
+            null);
+        return newHandle(opened, options.getOnStdout(), options.getOnStderr(), null, "ConnectOptions.timeoutMs");
     }
 
-    private void validatePid(int pid) {
+    void validatePid(int pid) {
         if (pid <= 0) {
             throw new IllegalArgumentException("PID must be positive");
         }
@@ -668,6 +800,31 @@ public class Commands {
     public static class ConnectOptions {
         private Long timeoutMs;
         private Long requestTimeoutMs;
+        private Consumer<String> onStdout;
+        private Consumer<String> onStderr;
+
+        /** Sets the callback receiving each stdout chunk of the process, as
+         * it arrives (output produced before the connection was opened is
+         * not replayed). The callback is invoked on the handle's read thread. */
+        public ConnectOptions onStdout(Consumer<String> onStdout) {
+            this.onStdout = onStdout;
+            return this;
+        }
+
+        /** Sets the callback receiving each stderr chunk of the process, as
+         * it arrives. Invoked on the handle's read thread. */
+        public ConnectOptions onStderr(Consumer<String> onStderr) {
+            this.onStderr = onStderr;
+            return this;
+        }
+
+        public Consumer<String> getOnStdout() {
+            return onStdout;
+        }
+
+        public Consumer<String> getOnStderr() {
+            return onStderr;
+        }
 
         /**
          * Sets the overall time limit in milliseconds for the whole
@@ -724,6 +881,19 @@ public class Commands {
         private Long requestTimeoutMs;
         private Consumer<String> onStdout;
         private Consumer<String> onStderr;
+        private String tag;
+
+        /** Sets the tag of the process, which identifies it in
+         * {@link #list()} ({@link ProcessInfo#getTag()}) and lets the
+         * official E2B SDK select a process by tag. */
+        public RunOptions tag(String tag) {
+            this.tag = tag;
+            return this;
+        }
+
+        public String getTag() {
+            return tag;
+        }
 
         /**
          * Sets the shell used to execute commands (default: /bin/bash).

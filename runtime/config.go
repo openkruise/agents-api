@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,13 +20,36 @@ const (
 	defaultRuntimePort         = 49983
 	defaultCodeInterpreterPort = 49999
 	defaultAuthHeader          = "Basic cm9vdDo="
+
+	// defaultStreamTimeout is the default lifetime of the streams the
+	// official E2B SDK bounds by default: an input stream (StreamInput), a
+	// PTY (Pty.Create, Pty.Connect) and a directory watch (WatchDir).
+	defaultStreamTimeout = 60 * time.Second
+
+	// keepalivePingSeconds is the keepalive interval in seconds, the value
+	// sent in keepalivePingHeader.
+	keepalivePingSeconds = 50
+
+	// keepalivePingInterval is how long such a stream may stay idle before
+	// the client asks the runtime to keep it alive. For input streams the
+	// client sends the keepalive itself; the other streams send
+	// keepalivePingHeader so the runtime sends the keepalives.
+	keepalivePingInterval = keepalivePingSeconds * time.Second
+
+	// keepalivePingHeader tells the runtime how often, in seconds, to send
+	// a keepalive on a streaming RPC, keeping the stream alive through
+	// proxies that would otherwise drop an idle connection.
+	keepalivePingHeader = "Keepalive-Ping-Interval"
 )
+
+// keepalivePingHeaderValue is the value sent in keepalivePingHeader.
+var keepalivePingHeaderValue = strconv.Itoa(keepalivePingSeconds)
 
 // Config stores everything needed to address and authenticate against the runtime service.
 type Config struct {
 	// Domain is the base domain the runtime service is served from. Default: "domain.app".
 	Domain string
-	// Scheme is the URL scheme: "https" (default) or "http".
+	// Scheme is the URL scheme: "http" (default) or "https".
 	Scheme string
 	// RuntimePort is the port the runtime service listens on inside the sandbox.
 	RuntimePort int

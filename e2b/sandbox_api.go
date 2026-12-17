@@ -47,7 +47,33 @@ type SandboxMetrics struct {
 
 // SnapshotInfo represents snapshot information.
 type SnapshotInfo struct {
+	// SnapshotID identifies the snapshot. It can be passed to Create as the
+	// template to create a sandbox from the snapshot.
 	SnapshotID string
+	// Names holds the full names of the snapshot template.
+	Names []string
+}
+
+// SnapshotListResult represents the result of listing snapshots with pagination support.
+type SnapshotListResult struct {
+	Snapshots []SnapshotInfo
+	NextToken string
+}
+
+// CreateSnapshotOpts contains options for creating a snapshot.
+type CreateSnapshotOpts struct {
+	// Name is an optional name of the snapshot template.
+	Name string
+}
+
+// ListSnapshotsOpts contains options for listing snapshots.
+type ListSnapshotsOpts struct {
+	// SandboxID filters snapshots by the sandbox they were created from.
+	SandboxID string
+	// NextToken is the cursor to start the list from (for pagination).
+	NextToken string
+	// Limit is the maximum number of items to return per page.
+	Limit int32
 }
 
 // SandboxCreateResponse represents the response from creating a sandbox.
@@ -316,6 +342,76 @@ func (s *SandboxApi) ConnectSandbox(ctx context.Context, sandboxID string, timeo
 	}
 
 	return resp, nil
+}
+
+// CreateSnapshot creates a snapshot of a running sandbox.
+// The returned SnapshotID can be passed to Create to create a new sandbox from the snapshot.
+func (s *SandboxApi) CreateSnapshot(ctx context.Context, sandboxID string, opts ...CreateSnapshotOpts) (*SnapshotInfo, error) {
+	// The request body is always sent: the management API rejects an empty body.
+	body := api.NewSandboxesSandboxIDSnapshotsPostRequest()
+	if len(opts) > 0 && opts[0].Name != "" {
+		body.SetName(opts[0].Name)
+	}
+
+	resp, httpResp, err := s.apiClient.SandboxesApi.SandboxesSandboxIDSnapshotsPost(ctx, sandboxID).
+		SandboxesSandboxIDSnapshotsPostRequest(*body).Execute()
+	if err != nil {
+		if httpResp != nil && httpResp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("sandbox %s not found", sandboxID)
+		}
+		return nil, fmt.Errorf("failed to create snapshot: %w", err)
+	}
+
+	return &SnapshotInfo{
+		SnapshotID: resp.GetSnapshotID(),
+		Names:      resp.GetNames(),
+	}, nil
+}
+
+// ListSnapshots lists snapshots with pagination support.
+// Returns a SnapshotListResult containing the snapshots and a NextToken for fetching the next page.
+func (s *SandboxApi) ListSnapshots(ctx context.Context, opts ...ListSnapshotsOpts) (*SnapshotListResult, error) {
+	req := s.apiClient.SnapshotsApi.SnapshotsGet(ctx)
+
+	if len(opts) > 0 {
+		o := opts[0]
+		if o.SandboxID != "" {
+			req = req.SandboxID(o.SandboxID)
+		}
+		if o.NextToken != "" {
+			req = req.NextToken(o.NextToken)
+		}
+		if o.Limit > 0 {
+			req = req.Limit(o.Limit)
+		}
+	}
+
+	resp, httpResp, err := req.Execute()
+	if err != nil {
+		return nil, fmt.Errorf("failed to list snapshots: %w", err)
+	}
+
+	snapshots := make([]SnapshotInfo, len(resp))
+	for i, snapshot := range resp {
+		snapshots[i] = SnapshotInfo{
+			SnapshotID: snapshot.GetSnapshotID(),
+			Names:      snapshot.GetNames(),
+		}
+	}
+
+	// Extract nextToken from response header for pagination
+	nextToken := httpResp.Header.Get("x-next-token")
+
+	return &SnapshotListResult{
+		Snapshots: snapshots,
+		NextToken: nextToken,
+	}, nil
+}
+
+// DeleteSnapshot deletes a snapshot by its ID.
+// Returns true if the snapshot was deleted, false if it was not found.
+func (s *SandboxApi) DeleteSnapshot(ctx context.Context, snapshotID string) (bool, error) {
+	return NewTemplateApi(s.config).Delete(ctx, snapshotID)
 }
 
 // Pause pauses a sandbox.
