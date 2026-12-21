@@ -188,7 +188,8 @@ e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
 | `Pause(ctx) (string, error)`           | Pause the sandbox                        |
 | `Kill(ctx) (bool, error)`              | Destroy the sandbox                      |
 | `CreateSnapshot(ctx, opts...) (*SnapshotInfo, error)` | Create a snapshot of this sandbox (see Snapshots) |
-| `ListSnapshots(ctx, opts...) (*SnapshotListResult, error)` | List the snapshots created from this sandbox |
+| `ListSnapshots(ctx, opts...)(*SnapshotListResult, error)` | List the snapshots created from this sandbox |
+| `UpdateNetwork(ctx, network SandboxNetworkUpdate) error` | Replace the egress configuration of this sandbox (see [Network update](#network-update)) |
 | `Close(ctx) error`                     | Alias for `Kill`, convenient for `defer` |
 
 `Sandbox` embeds `*runtime.Client` and exposes four sub-modules:
@@ -224,6 +225,7 @@ e2b.WithDomain("example.com"),
 | `CreateSnapshot(ctx, sandboxID, opts ...CreateSnapshotOpts) (*SnapshotInfo, error)` | Create a snapshot of a sandbox          |
 | `ListSnapshots(ctx, opts ...ListSnapshotsOpts) (*SnapshotListResult, error)` | List snapshots, with pagination         |
 | `DeleteSnapshot(ctx, snapshotID) (bool, error)`                               | Delete a snapshot; returns `false, nil` if not found |
+| `UpdateNetwork(ctx, sandboxID, network SandboxNetworkUpdate) error`          | Replace the egress configuration; 404 returns `not found` |
 
 ### ListSandboxOpts
 
@@ -318,6 +320,26 @@ NextToken string // Cursor of the next page, empty when there is none
 - Only the `Name` of the snapshot is accepted; the official `mode` option is not supported.
 - On Kruise Agents, deleting a snapshot that does not exist also succeeds, so `DeleteSnapshot` always returns
   `true` there (the E2B cloud answers 404, which gives `false`).
+
+### Network update
+
+`UpdateNetwork` replaces the egress configuration of a running sandbox — the counterpart of the official
+`sandbox.update_network` / `SandboxApi.update_network`. It is available on a `Sandbox` and on a `SandboxApi`.
+
+```go
+err := sb.UpdateNetwork(ctx, e2b.SandboxNetworkUpdate{
+    AllowOut: []string{"10.0.0.0/8"},
+    DenyOut:  []string{"10.1.0.0/16"},
+})
+err = api.UpdateNetwork(ctx, sandboxID, e2b.SandboxNetworkUpdate{
+    Rules: map[string][]e2b.SandboxNetworkRule{
+        "example.com": {{Transform: &e2b.SandboxNetworkTransform{Headers: map[string]string{"X-Token": "secret"}}}},
+    },
+})
+```
+
+The configuration is replaced as a whole: the fields that are left out are cleared on the server. A nil `Rules` map
+keeps the existing rules, an empty one clears them. A sandbox that cannot be updated answers 409.
 
 ### Template API (TemplateApi)
 
@@ -708,8 +730,8 @@ the HTTP `/files` endpoint.
 | `WriteText(ctx, path, content string, user...) (*WriteInfo, error)` | Write file content (text)                                    |
 | `WatchDir(ctx, path, onEvent, opts ...WatchOpts) (*WatchHandle, error)` | Watch a directory for changes and call `onEvent` for each one |
 
-`Rename` and `GetInfo` return an error when the server does not return the information of the file or directory,
-instead of an empty result.
+As in the official E2B Python SDK 2.68.0, `Rename` and `GetInfo` return an empty `EntryInfo`, rather than an error,
+when the server does not return the information of the file or directory. The `Type` of that entry is empty.
 
 `WatchDir` reports the changes of a directory to a callback from a background goroutine, until the watch ends:
 
@@ -761,8 +783,8 @@ io.Copy(os.Stdout, rc)
 
 ## Differences with the official E2B SDK on Kruise Agents
 
-The API follows the official E2B SDK. What Kruise Agents does not support behaves as follows there (against the E2B
-cloud the official behaviour applies):
+The API follows the official E2B SDK; the reference taken for this version is the official E2B Python SDK 2.68.0.
+What Kruise Agents does not support behaves as follows there (against the E2B cloud the official behaviour applies):
 
 | Official SDK                                                    | On Kruise Agents                                                                                                    |
 |-----------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|
@@ -772,12 +794,16 @@ cloud the official behaviour applies):
 | `network.maskRequestHost` (`WithNetwork`)                       | Rejected with 400 as soon as it is set                                                                               |
 | `egressProxy`                                                   | Rejected with 400 as soon as it is set. It cannot be set through this SDK: `api.SandboxNetworkConfig` has no such field |
 | `commands.closeStdin` (`Commands.CloseStdin`)                   | Depends on the sandbox's envd — see below |
-| `sandbox.updateNetwork` / `SandboxApi.updateNetwork`             | No wrapper is provided in this version of the Go SDK                                                                  |
+| `sandbox.updateNetwork` (`UpdateNetwork`, `allow_internet_access`) | The field is ignored; `allowOut`, `denyOut` and `rules` are applied |
 | Endpoints without a route on Kruise Agents (template builds, `/v2/templates`, volumes) | 404                                                                                          |
 
 - **`Commands.CloseStdin` requires envd support.** On Kruise Agents, availability depends on whether the envd running
   in the target sandbox implements the `CloseStdin` RPC. If it does not, the call fails without signalling EOF.
   Ending an input stream with `CommandInputHandle.Close` does not signal EOF, regardless of RPC support.
+  The official E2B Python SDK 2.68.0 also refuses the call when the envd version reported by the management API
+  is below 0.5.2. This SDK does not check that version: Kruise Agents reports a fixed value there (`0.2.10` for
+  a sandbox, `0.1.1` for a template) that does not follow the envd actually running in the sandbox, so the check
+  would reject every sandbox.
 - **The time limits of the new streams default to 60 seconds.** `PtyCreateOpts.Timeout`,
   `PtyConnectOpts.Timeout`, `StreamInputOpts.Timeout` and `WatchOpts.Timeout` follow the official default: zero
   applies 60s, a negative value disables the limit (the official SDKs take 0 for "no limit"). `RunOpts.Timeout`

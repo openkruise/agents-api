@@ -319,17 +319,16 @@ func TestWatchDirSurfacesRejection(t *testing.T) {
 	}
 }
 
-// TestFilesystemReportsMissingEntry pins that rename and getInfo fail, instead
-// of returning nothing, when the runtime reports no entry.
-func TestFilesystemReportsMissingEntry(t *testing.T) {
-	for name, call := range map[string]func(ctx context.Context, filesystem *Filesystem) error{
-		"Rename": func(ctx context.Context, filesystem *Filesystem) error {
-			_, err := filesystem.Rename(ctx, "/a", "/b")
-			return err
+// TestFilesystemReturnsEmptyEntryInfo pins that rename and getInfo return an
+// empty EntryInfo, as the official E2B Python SDK 2.68.0 does, instead of
+// failing, when the runtime reports no entry.
+func TestFilesystemReturnsEmptyEntryInfo(t *testing.T) {
+	for name, call := range map[string]func(ctx context.Context, filesystem *Filesystem) (*EntryInfo, error){
+		"Rename": func(ctx context.Context, filesystem *Filesystem) (*EntryInfo, error) {
+			return filesystem.Rename(ctx, "/a", "/b")
 		},
-		"GetInfo": func(ctx context.Context, filesystem *Filesystem) error {
-			_, err := filesystem.GetInfo(ctx, "/a")
-			return err
+		"GetInfo": func(ctx context.Context, filesystem *Filesystem) (*EntryInfo, error) {
+			return filesystem.GetInfo(ctx, "/a")
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -341,9 +340,15 @@ func TestFilesystemReportsMissingEntry(t *testing.T) {
 			rpc := filesystemconnect.NewFilesystemClient(server.Client(), server.URL)
 			filesystem := NewFilesystem(rpc, server.Client(), server.Client(), server.URL, nil)
 
-			err := call(context.Background(), filesystem)
-			if err == nil || !strings.Contains(err.Error(), "expected to receive information") {
-				t.Errorf("%s() error = %v, want an error about the missing information", name, err)
+			info, err := call(context.Background(), filesystem)
+			if err != nil {
+				t.Fatalf("%s() error = %v, want no error", name, err)
+			}
+			if info == nil {
+				t.Fatalf("%s() = nil, want an empty EntryInfo", name)
+			}
+			if *info != (EntryInfo{}) {
+				t.Errorf("%s() = %+v, want an empty EntryInfo", name, *info)
 			}
 		})
 	}

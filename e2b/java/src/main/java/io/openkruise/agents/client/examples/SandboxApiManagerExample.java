@@ -256,10 +256,9 @@ public class SandboxApiManagerExample {
             }
 
             // 13. Update the network configuration of a running sandbox. The
-            // Go SDK does not provide this operation.
-            // The egress configuration is replaced as a whole: Kruise Agents
-            // ignores allow_internet_access, and rules that are not given are
-            // cleared.
+            // egress configuration is replaced as a whole: Kruise Agents
+            // ignores allow_internet_access, and the rules that are not given
+            // again are cleared.
             api.updateNetwork(sandboxId, new SandboxNetworkUpdateConfig().allowInternetAccess(true));
             System.out.println("Network updated: the egress configuration was replaced");
 

@@ -169,9 +169,9 @@ public class Filesystem {
      *
      * @param oldPath path to the file or directory to rename
      * @param newPath new path for the file or directory
-     * @return information about the renamed file or directory
-     * @throws SandboxException when the runtime returned no information about
-     *         the renamed entry
+     * @return information about the renamed file or directory; an empty
+     *         EntryInfo when the runtime reports none, as in the official E2B
+     *         Python SDK 2.68.0
      */
     public EntryInfo rename(String oldPath, String newPath) {
         MoveRequest params = MoveRequest.newBuilder()
@@ -194,12 +194,9 @@ public class Filesystem {
         } catch (Exception e) {
             throw new RuntimeException("Failed to rename", e);
         }
-        // Like the official E2B SDKs, a response without information about
-        // the renamed entry is an error rather than an empty result.
-        if (!moveResponse.hasEntry()) {
-            throw new SandboxException(
-                "Expected to receive information about the moved object: " + oldPath + " -> " + newPath);
-        }
+        // As in the official E2B Python SDK 2.68.0, a response without
+        // information about the renamed entry yields an empty EntryInfo
+        // rather than an error.
         return toEntryInfo(moveResponse.getEntry());
     }
 
@@ -255,7 +252,9 @@ public class Filesystem {
      * Get information about a file or directory.
      *
      * @param path path to a file or directory
-     * @return information about the file or directory
+     * @return information about the file or directory; an empty EntryInfo
+     *         when the runtime reports none, as in the official E2B Python
+     *         SDK 2.68.0
      */
     public EntryInfo getInfo(String path) {
         StatRequest params = StatRequest.newBuilder()
@@ -277,12 +276,8 @@ public class Filesystem {
         } catch (Exception e) {
             throw new RuntimeException("Failed to get file info: " + path, e);
         }
-        // Like the official E2B SDKs, a response without file information is
-        // an error rather than an empty result.
-        if (!statResponse.hasEntry()) {
-            throw new SandboxException(
-                "Expected to receive information about the file or directory: " + path);
-        }
+        // As in the official E2B Python SDK 2.68.0, a response without file
+        // information yields an empty EntryInfo rather than an error.
         return toEntryInfo(statResponse.getEntry());
     }
 
@@ -931,7 +926,12 @@ public class Filesystem {
     }
 
     private EntryInfo toEntryInfo(io.openkruise.agents.client.runtime.envd.filesystem.EntryInfo entry) {
-        return new EntryInfo(entry.getName(), mapFileType(entry.getType()), entry.getPath(), entry.getSize(),
+        // An entry the runtime left unset carries no type: as in the official
+        // E2B Python SDK 2.68.0, its type is then null rather than an error.
+        FileType type = entry.getType() == io.openkruise.agents.client.runtime.envd.filesystem.FileType.FILE_TYPE_UNSPECIFIED
+            ? null
+            : mapFileType(entry.getType());
+        return new EntryInfo(entry.getName(), type, entry.getPath(), entry.getSize(),
             entry.getMode(), entry.getPermissions(), entry.getOwner(), entry.getGroup(),
             entry.hasModifiedTime() ? entry.getModifiedTime() : null,
             entry.hasSymlinkTarget() ? entry.getSymlinkTarget() : null);

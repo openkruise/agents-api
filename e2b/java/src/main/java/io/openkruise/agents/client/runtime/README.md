@@ -438,7 +438,7 @@ read/write uses the HTTP `/files` endpoint.
 | `listDir(String path)`                 | List directory entries (depth=1)                |
 | `listDir(String path, int depth)`      | List directory entries (specified depth)        |
 | `makeDir(String path)`                 | Create directory recursively; `false` if exists |
-| `rename(String oldPath, String newPath)` | Rename/move a file or directory, returns `EntryInfo`; throws `SandboxException` when the server returns no information |
+| `rename(String oldPath, String newPath)` | Rename/move a file or directory, returns `EntryInfo`; an empty `EntryInfo` when the server returns no information (`getType()` is then `null`), as in the official E2B Python SDK 2.68.0 |
 | `move(String oldPath, String newPath)` | **Deprecated** alias of `rename`; only reports whether the request succeeded (`boolean`) |
 
 **File Information**
@@ -446,7 +446,7 @@ read/write uses the HTTP `/files` endpoint.
 | Method                 | Description                                  |
 |------------------------|----------------------------------------------|
 | `exists(String path)`  | Check if path exists                         |
-| `getInfo(String path)` | Get file/directory info, returns `EntryInfo`; throws `SandboxException` when the server returns no information |
+| `getInfo(String path)` | Get file/directory info, returns `EntryInfo`; an empty `EntryInfo` when the server returns no information (`getType()` is then `null`), as in the official E2B Python SDK 2.68.0 |
 
 **File Read / Write**
 
@@ -723,12 +723,15 @@ try (RuntimeClient client = RuntimeClient.create(sandboxID, config)) {
 
 ## 8. Differences with the official E2B SDK
 
-The data-plane API follows the official E2B JS SDK. Where the two differ, or where a call behaves differently on
-Kruise Agents than on the E2B cloud:
+The data-plane API follows the official E2B JS SDK; the official Python SDK it is compared with in this version is
+2.68.0. Where the two differ, or where a call behaves differently on Kruise Agents than on the E2B cloud:
 
 - **`closeStdin` requires envd support.** On Kruise Agents, availability depends on whether the envd running in
   the target sandbox implements the `CloseStdin` RPC. If it does not, the call fails without signalling EOF.
   Ending an input stream with `CommandInputHandle.close` does not signal EOF, regardless of RPC support.
+  The official E2B Python SDK 2.68.0 also refuses the call when the envd version reported by the management API
+  is below 0.5.2. This SDK does not check a version: the one the management API reports is fixed on Kruise Agents
+  (`0.2.10` for a sandbox, `0.1.1` for a template) and does not follow the envd actually running in the sandbox.
 - **`sendInput`, `closeStdin`, `streamInput` and `sendSignal` are methods of `Commands`** (of `Pty` for a PTY) that
   take the PID; the official SDK keeps `sendStdin` / `closeStdin` on the command handle.
 - **Output callbacks are dispatched on a background thread.** `RunOptions.onStdout` / `onStderr` and
@@ -743,8 +746,8 @@ Kruise Agents than on the E2B cloud:
   directory watch. The existing `run`, `runBackground` and `connect` requests do not send it yet.
 - **`watchDir` takes neither `include_entry` nor `allow_network_mounts`**; the official SDK's two options are not
   supported.
-- **Compared with the official Python SDK:** its synchronous `send_input` takes a list of chunks in one call and
-  has no input stream object, and its synchronous `watch_dir` returns a handle to pull events from with
-  `get_new_events` instead of taking a callback. This SDK follows the JS SDK in both cases. Its `rename` returns an
-  empty file info instead of an error when the server returns none; here `rename` and `getInfo` throw a
-  `SandboxException` in that case.
+- **Compared with the official Python SDK 2.68.0:** its synchronous `send_input` takes a list of chunks in one call
+  and has no input stream object, and its synchronous `watch_dir` returns a handle to pull events from with
+  `get_new_events` instead of taking a callback. This SDK follows the JS SDK in both cases. Its `rename` and
+  `get_info` return an empty file info instead of an error when the server returns none; `rename` and `getInfo`
+  do the same here.

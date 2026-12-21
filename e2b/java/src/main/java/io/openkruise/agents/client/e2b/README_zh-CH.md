@@ -356,7 +356,7 @@ CommandHandle handle=sandbox.commands.runBackground("cat",new Commands.RunOption
 
 - **结束输入流不等于向进程发送 EOF**：`cat` 会一直运行，直到 `closeStdin` 关闭其 stdin 或将其终止。
 - `StreamInputOpts.timeoutMs` 约束整条输入流。不设置时与官方 SDK 一样默认 60 秒，`0` 表示不限制，负数抛出 `IllegalArgumentException`。流空闲时客户端会发送保活。
-- 与官方 Python SDK 的差异：其同步版 `send_input` 一次接收一组数据块，没有输入流对象。本 SDK 在此以官方 JS SDK 为准。
+- 与官方 Python SDK 2.68.0 的差异：其同步版 `send_input` 一次接收一组数据块，没有输入流对象。本 SDK 在此以官方 JS SDK 为准。
 - 必须设置 `RunOptions.stdin(true)`，进程才能读取输入。
 - `RunOptions.tag("...")` 为命令打标签；`list()` 通过 `ProcessInfo.getTag()` 返回。
 
@@ -428,7 +428,7 @@ Pty.PtyCreateOptions opts=new Pty.PtyCreateOptions()
 | `listDir(String path)`                 | 列出目录条目（depth=1）      |
 | `listDir(String path, int depth)`      | 列出目录条目（指定深度）         |
 | `makeDir(String path)`                 | 递归创建目录；已存在返回 `false` |
-| `rename(String oldPath, String newPath)` | 重命名/移动文件或目录，返回 `EntryInfo`；服务端未返回信息时抛出 `SandboxException` |
+| `rename(String oldPath, String newPath)` | 重命名/移动文件或目录，返回 `EntryInfo`；服务端未返回信息时返回空的 `EntryInfo`（此时 `getType()` 返回 `null`），与官方 E2B Python SDK 2.68.0 一致 |
 | `move(String oldPath, String newPath)` | **已废弃**，`rename` 的别名；仅返回请求是否成功（`boolean`）         |
 
 **文件信息**
@@ -436,7 +436,7 @@ Pty.PtyCreateOptions opts=new Pty.PtyCreateOptions()
 | 方法                     | 说明                       |
 |------------------------|--------------------------|
 | `exists(String path)`  | 路径是否存在                   |
-| `getInfo(String path)` | 获取文件/目录信息，返回 `EntryInfo`；服务端未返回信息时抛出 `SandboxException` |
+| `getInfo(String path)` | 获取文件/目录信息，返回 `EntryInfo`；服务端未返回信息时返回空的 `EntryInfo`（此时 `getType()` 返回 `null`），与官方 E2B Python SDK 2.68.0 一致 |
 
 **文件读写**
 
@@ -811,7 +811,7 @@ RuntimeConfig config=new RuntimeConfig.Builder()
 
 ## 八、在 Kruise Agents 上与 E2B 官方 SDK 的差异
 
-本 API 以 E2B 官方 SDK 为准。Kruise Agents 不支持的部分，在其上的表现如下（连接 E2B 云时遵循官方行为）：
+本 API 以 E2B 官方 SDK 为准，本版本对照的是官方 E2B Python SDK 2.68.0。Kruise Agents 不支持的部分，在其上的表现如下（连接 E2B 云时遵循官方行为）：
 
 | 官方 SDK                                                    | 在 Kruise Agents 上                                                                                                    |
 |-----------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|
@@ -824,7 +824,7 @@ RuntimeConfig config=new RuntimeConfig.Builder()
 | `sandbox.updateNetwork`（`allowInternetAccess`）                 | 该字段被忽略；`allowOut`、`denyOut` 和 `rules` 正常生效                                                 |
 | Kruise Agents 上没有路由的端点（模板构建、`/v2/templates`、卷） | 404                                                                                          |
 
-- **`Commands.closeStdin` 需要 envd 支持。** 在 Kruise Agents 上，能否调用取决于目标沙箱中运行的 envd 是否实现 `CloseStdin` RPC。若未实现，调用会失败，不会向进程发送 EOF。无论是否支持该 RPC，使用 `CommandInputHandle.close` 结束输入流都不会发送 EOF。
+- **`Commands.closeStdin` 需要 envd 支持。** 在 Kruise Agents 上，能否调用取决于目标沙箱中运行的 envd 是否实现 `CloseStdin` RPC。若未实现，调用会失败，不会向进程发送 EOF。无论是否支持该 RPC，使用 `CommandInputHandle.close` 结束输入流都不会发送 EOF。官方 E2B Python SDK 2.68.0 还会在管理面上报的 envd 版本低于 0.5.2 时直接报错。本 SDK 不做这项检查：Kruise Agents 上报的版本是固定值（sandbox 为 `0.2.10`，模板为 `0.1.1`），不随沙箱里实际运行的 envd 变化，按它检查会把所有 sandbox 都拒绝。
 - **`sendInput`、`closeStdin` 和 `streamInput` 是 `Commands` 的方法**（PTY 上是 `Pty` 的方法），按 PID 寻址；官方 SDK 把它们放在命令句柄上。`sendSignal` 同理。
 - **新增流的默认时限为 60 秒。** `PtyCreateOptions.timeoutMs`、`PtyConnectOptions.timeoutMs`、`StreamInputOpts.timeoutMs` 和 `WatchOptions.timeoutMs` 遵循官方默认值：不设置即 60 秒，`0` 表示不限制，负数抛出 `IllegalArgumentException`（官方 SDK 以 0 表示“不限制”）。`RunOptions.timeoutMs` 和 `ConnectOptions.timeoutMs` 保持原有规则：不设置或 0 表示不限制。
 - **`Keepalive-Ping-Interval` 只在新增的流上发送**：PTY 创建/连接、输入流和目录监听。既有的 `run`、`runBackground` 和 `connect` 请求暂不发送。

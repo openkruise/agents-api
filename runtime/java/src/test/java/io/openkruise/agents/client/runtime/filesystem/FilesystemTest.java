@@ -38,8 +38,9 @@ import static org.junit.Assert.fail;
  * format as envd (JSON unary responses, envelope-framed server-streaming
  * watch responses — a mirror of runtime/watch_test.go on the Go side):
  * <ul>
- *   <li>rename and getInfo fail when the runtime returned no entry
- *       information, instead of answering with an empty result</li>
+ *   <li>rename and getInfo answer an empty EntryInfo when the runtime
+ *       returned no entry information, as the official E2B Python SDK 2.68.0
+ *       does</li>
  *   <li>move stays as an alias of rename</li>
  *   <li>watchDir returns once the watch started, dispatches the events from
  *       a background thread, and reports how it ended to onExit exactly
@@ -269,19 +270,17 @@ public class FilesystemTest {
     }
 
     @Test(timeout = 15000)
-    public void renameWithoutEntryInfoIsAnError() throws Exception {
-        // Official E2B contract (JS throws, Go renames and fails): a response
-        // without information about the renamed entry is an error rather
-        // than an empty result.
+    public void renameWithoutEntryInfoReturnsAnEmptyEntry() throws Exception {
+        // As in the official E2B Python SDK 2.68.0: a response without
+        // information about the renamed entry yields an empty EntryInfo
+        // rather than an error.
         try (MockEnvd envd = MockEnvd.start((server, exchange, path) -> server.respondJson(exchange, "{}"))) {
             Filesystem fs = filesystemFor(envd);
-            try {
-                fs.rename("/home/user/todo.txt", "/home/user/notes.txt");
-                fail("expected a SandboxException for a response without entry information");
-            } catch (SandboxException e) {
-                assertTrue("expected the missing-information message, got: " + e.getMessage(),
-                    e.getMessage().contains("Expected to receive information about the moved object"));
-            }
+            Filesystem.EntryInfo info = fs.rename("/home/user/todo.txt", "/home/user/notes.txt");
+            assertEquals("", info.getName());
+            assertEquals("", info.getPath());
+            assertNull("an entry without a type has a null type", info.getType());
+            assertTrue("move() must still report success", fs.move("/home/user/todo.txt", "/home/user/notes.txt"));
         }
     }
 
@@ -297,7 +296,7 @@ public class FilesystemTest {
     }
 
     @Test(timeout = 15000)
-    public void getInfoRequiresEntryInfo() throws Exception {
+    public void getInfoWithoutEntryInfoReturnsAnEmptyEntry() throws Exception {
         try (MockEnvd envd = MockEnvd.start((server, exchange, path) -> server.respondJson(exchange, ENTRY_JSON))) {
             Filesystem fs = filesystemFor(envd);
             Filesystem.EntryInfo info = fs.getInfo("/home/user/notes.txt");
@@ -306,13 +305,12 @@ public class FilesystemTest {
         }
         try (MockEnvd envd = MockEnvd.start((server, exchange, path) -> server.respondJson(exchange, "{}"))) {
             Filesystem fs = filesystemFor(envd);
-            try {
-                fs.getInfo("/home/user/missing.txt");
-                fail("expected a SandboxException for a response without entry information");
-            } catch (SandboxException e) {
-                assertTrue("expected the missing-information message, got: " + e.getMessage(),
-                    e.getMessage().contains("Expected to receive information about the file or directory"));
-            }
+            // As in the official E2B Python SDK 2.68.0: a response without file
+            // information yields an empty EntryInfo rather than an error.
+            Filesystem.EntryInfo info = fs.getInfo("/home/user/missing.txt");
+            assertEquals("", info.getName());
+            assertEquals("", info.getPath());
+            assertNull("an entry without a type has a null type", info.getType());
         }
     }
 

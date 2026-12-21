@@ -232,6 +232,12 @@ func (s *Sandbox) Kill(ctx context.Context) (bool, error) {
 	return s.api.Kill(ctx, s.SandboxID())
 }
 
+// UpdateNetwork replaces the network configuration of this sandbox.
+// The configuration is replaced as a whole: fields that are left out are cleared.
+func (s *Sandbox) UpdateNetwork(ctx context.Context, network SandboxNetworkUpdate) error {
+	return s.api.UpdateNetwork(ctx, s.SandboxID(), network)
+}
+
 // CreateSnapshot creates a snapshot of this sandbox.
 // The returned SnapshotID can be passed to Create to create a new sandbox from the snapshot.
 func (s *Sandbox) CreateSnapshot(ctx context.Context, opts ...CreateSnapshotOpts) (*SnapshotInfo, error) {

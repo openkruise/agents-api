@@ -387,7 +387,7 @@ CommandHandle handle=sandbox.commands.runBackground("cat",new Commands.RunOption
 - `StreamInputOpts.timeoutMs` bounds the whole input stream. Unset applies the default of 60s like the official
   SDK, `0` means no limit, a negative value throws `IllegalArgumentException`. While the stream is idle the client
   sends keepalives.
-- Compared with the official Python SDK: its synchronous `send_input` takes a list of chunks in one call and has no
+- Compared with the official Python SDK 2.68.0: its synchronous `send_input` takes a list of chunks in one call and has no
   input stream object. This SDK follows the JS SDK here.
 - `RunOptions.stdin(true)` must be set for the process to read the input.
 - `RunOptions.tag("...")` labels the command; `list()` reports it back as `ProcessInfo.getTag()`.
@@ -465,7 +465,7 @@ read/write uses the HTTP `/files` endpoint.
 | `listDir(String path)`                 | List directory entries (depth=1)                |
 | `listDir(String path, int depth)`      | List directory entries (specified depth)        |
 | `makeDir(String path)`                 | Create directory recursively; `false` if exists |
-| `rename(String oldPath, String newPath)` | Rename/move a file or directory, returns `EntryInfo`; throws `SandboxException` when the server returns no information |
+| `rename(String oldPath, String newPath)` | Rename/move a file or directory, returns `EntryInfo`; an empty `EntryInfo` when the server returns no information (`getType()` is then `null`), as in the official E2B Python SDK 2.68.0 |
 | `move(String oldPath, String newPath)` | **Deprecated** alias of `rename`; only reports whether the request succeeded (`boolean`) |
 
 **File Information**
@@ -473,7 +473,7 @@ read/write uses the HTTP `/files` endpoint.
 | Method                 | Description                                  |
 |------------------------|----------------------------------------------|
 | `exists(String path)`  | Check if path exists                         |
-| `getInfo(String path)` | Get file/directory info, returns `EntryInfo`; throws `SandboxException` when the server returns no information |
+| `getInfo(String path)` | Get file/directory info, returns `EntryInfo`; an empty `EntryInfo` when the server returns no information (`getType()` is then `null`), as in the official E2B Python SDK 2.68.0 |
 
 **File Read / Write**
 
@@ -858,8 +858,8 @@ See Runtime layer docs: [README](../runtime/README.md) | [Chinese Docs](../runti
 
 ## 8. Differences with the official E2B SDK on Kruise Agents
 
-The API follows the official E2B SDK. What Kruise Agents does not support behaves as follows there (against the E2B
-cloud the official behaviour applies):
+The API follows the official E2B SDK; the reference taken for this version is the official E2B Python SDK 2.68.0.
+What Kruise Agents does not support behaves as follows there (against the E2B cloud the official behaviour applies):
 
 | Official SDK                                                    | On Kruise Agents                                                                                                    |
 |-----------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|
@@ -875,6 +875,10 @@ cloud the official behaviour applies):
 - **`Commands.closeStdin` requires envd support.** On Kruise Agents, availability depends on whether the envd running
   in the target sandbox implements the `CloseStdin` RPC. If it does not, the call fails without signalling EOF.
   Ending an input stream with `CommandInputHandle.close` does not signal EOF, regardless of RPC support.
+  The official E2B Python SDK 2.68.0 also refuses the call when the envd version reported by the management API
+  is below 0.5.2. This SDK does not check that version: Kruise Agents reports a fixed value there (`0.2.10` for
+  a sandbox, `0.1.1` for a template) that does not follow the envd actually running in the sandbox, so the check
+  would reject every sandbox.
 - **`sendInput`, `closeStdin` and `streamInput` are methods of `Commands`** (and of `Pty` for a PTY) that take the
   PID; the official SDK keeps them on the command handle. The same goes for `sendSignal`.
 - **The time limits of the new streams default to 60 seconds.** `PtyCreateOptions.timeoutMs`,

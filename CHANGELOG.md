@@ -118,44 +118,59 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
     as default (not the Kubernetes default StorageClass). `volume-example`
     checks the 401 mapping only with `-check-auth`, since a cluster with API
     key authentication disabled handles an invalid key as an anonymous user.
-- Go: PTY support, aligned with the official E2B `sandbox.pty` (`runtime/pty.go`).
+- Go: PTY support, following `sandbox.pty` of the official E2B Python SDK
+  2.68.0 (`runtime/pty.go`).
   `Client.Pty` (`*Pty`, also reachable as `sb.Pty` on an e2b `Sandbox`) exposes
   `Create(ctx, PtyCreateOpts)` — an interactive login shell (`/bin/bash -i -l`)
   in a new pseudo-terminal —, `Connect(ctx, pid, PtyConnectOpts)`, `SendInput`,
   `StreamInput`, `Resize` and `Kill`. The PTY output is delivered to
   `PtyCreateOpts.OnData` / `PtyConnectOpts.OnData` as it arrives; `Create` and
   `Connect` return the `CommandHandle` of the shell process.
-- Go: streaming stdin, aligned with the official E2B `streamInput`
-  (`runtime/input_handle.go`). `Commands.StreamInput(ctx, pid, opts...)` and
+- Go: streaming stdin, following `stream_input` of the official E2B Python
+  SDK 2.68.0 (`runtime/input_handle.go`). `Commands.StreamInput(ctx, pid, opts...)` and
   `Pty.StreamInput(ctx, pid, opts...)` open an ordered input stream and return
   a `*CommandInputHandle`: `Send([]byte)` queues input in call order, `Close()`
   ends the stream. Ending the stream does not signal EOF to the process —
   `Commands.CloseStdin(ctx, pid)` does (see Known limitations for Kruise
   Agents). `Commands.SendSignal(ctx, pid, signal)` sends a signal to a process.
-  The official SDK keeps `sendStdin` and `closeStdin` on the command handle;
-  here they sit on `Commands` next to `SendStdin`, since they address the
-  process by PID.
+  The official E2B Python SDK 2.68.0 offers `send_stdin` and `close_stdin` on
+  both `commands` and the command handle; this SDK keeps them on `Commands`
+  only, next to `SendStdin`, since they address the process by PID.
 - Go: `RunOpts.Tag` labels a command; `Commands.List` reports it back as
-  `ProcessInfo.Tag`.
+  `ProcessInfo.Tag`. (The official E2B Python SDK 2.68.0 has no `tag`
+  parameter on `run()`; its `list()` reports the tag.)
 - Go: `Filesystem.WatchDir(ctx, path, onEvent, opts...)` (`runtime/watch.go`)
-  — watch a directory for changes, as the official E2B `watchDir` does. Events
-  (`FilesystemEvent{Name, Type}`: chmod, create, remove, rename, write) are
-  delivered to the callback from a background goroutine until the watch ends;
-  `WatchOpts` takes `Recursive`, `Timeout`, `RequestTimeout` and `OnExit`;
-  `WatchHandle.Stop()` ends the watch.
-- Go: the new streams send the official `Keepalive-Ping-Interval` header and
-  stay alive with periodic pings while idle: PTY create/connect, the input
-  streams and the directory watch. See Changed for their time limits.
+  — watch a directory for changes, as the official E2B Python SDK 2.68.0
+  `watch_dir` does. Events (`FilesystemEvent{Name, Type}`: chmod, create,
+  remove, rename, write) are delivered to the callback from a background
+  goroutine until the watch ends; `WatchOpts` takes `Recursive`, `Timeout`,
+  `RequestTimeout` and `OnExit`; `WatchHandle.Stop()` ends the watch.
+- Go: the new streams send the `Keepalive-Ping-Interval` header of the
+  official E2B Python SDK 2.68.0 (50 seconds) and stay alive with periodic
+  pings while idle: PTY create/connect, the input streams and the directory
+  watch. See Changed for their time limits.
 - Go: `CommandHandle.IsCompleted()`.
-- Go: snapshot and template management in the e2b package, aligned with the
-  official E2B SDK:
+- Go: snapshot and template management in the e2b package, following the
+  official E2B Python SDK 2.68.0:
   - `SandboxApi.CreateSnapshot`, `SandboxApi.ListSnapshots` (paged) and
     `SandboxApi.DeleteSnapshot`; `Sandbox.CreateSnapshot` and
     `Sandbox.ListSnapshots` (always scoped to that sandbox). A snapshot ID is
     passed to `e2b.Create` in place of a template ID.
   - `TemplateApi` (`e2b.NewTemplateApi`): `List`, `GetInfo` and `Delete` for
     templates; `SandboxApi.DeleteSnapshot` deletes through the same endpoint.
+    The `Template` class of the Python SDK 2.68.0 only builds templates — it
+    has no list, get or delete — so the shape of `TemplateApi` follows this
+    SDK's conventions.
   - `Sandbox.EnvdVersion()`.
+- `SandboxApi.UpdateNetwork(ctx, sandboxID, SandboxNetworkUpdate)` and
+  `Sandbox.UpdateNetwork(ctx, network)`, the counterpart of `update_network`
+  in the official E2B Python SDK 2.68.0. The configuration replaces the whole
+  egress configuration: the fields that are left out are cleared, a nil
+  `Rules` map keeps the existing rules and an empty one clears them. The
+  generated client has no method for this endpoint, so the request is sent
+  directly, like the template reads. A missing sandbox is reported as
+  `sandbox <id> not found`; other failures carry the status and the message
+  of the response.
 - Go: documentation and examples for the additions above. The four Go READMEs
   (runtime and e2b, English and Chinese) document the PTY, the input streams,
   signals and `CloseStdin`, directory watching, snapshots and templates, and
@@ -163,7 +178,8 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   official SDK, and how fields and endpoints that Kruise Agents does not
   support behave there. `examples/e2b-example` gained the matching steps,
   including the time limits and the keepalive of the streams, the connect
-  callbacks and the sandbox-level snapshot API;
+  callbacks and the sandbox-level snapshot API, and the network update
+  (step 13);
   `examples/runtime-example` no longer repeats the command steps of the e2b
   example. `examples/e2b-example` takes its connection settings from the same
   environment variables as the other Go examples: `E2B_PROTOCOL` (now
@@ -178,8 +194,8 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   non-zero exit codes throw with the result attached, the wait for a
   command to start is bounded for both Start and Connect, and
   `disconnect()` never issues a kill.
-- Java: PTY support, aligned with the official E2B `sandbox.pty`
-  (`commands/Pty.java`; `RuntimeClient.pty`, also reachable as `sandbox.pty`
+- Java: PTY support, following `sandbox.pty` of the official E2B Python SDK
+  2.68.0 (`commands/Pty.java`; `RuntimeClient.pty`, also reachable as `sandbox.pty`
   on an e2b `Sandbox`). `create(PtyCreateOptions)` starts an interactive
   login shell (`/bin/bash -i -l`) in a new pseudo-terminal, `connect(pid,
   PtyConnectOptions)` attaches to a running one; both return the
@@ -188,19 +204,21 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   terminal, `kill(pid)` kills the shell. The options carry `cols`, `rows`,
   `onData` (the PTY's output, as bytes, as it arrives), `timeoutMs`,
   `requestTimeoutMs`, `user`, `envs` and `cwd`.
-- Java: streaming stdin, aligned with the official E2B `streamInput`
-  (`commands/CommandInputHandle.java`). `Commands.streamInput(pid)` /
+- Java: streaming stdin, following `stream_input` of the official E2B Python
+  SDK 2.68.0 (`commands/CommandInputHandle.java`). `Commands.streamInput(pid)` /
   `streamInput(pid, StreamInputOpts)` and `Pty.streamInput(...)` open an
   ordered input stream and return a `CommandInputHandle`: `send(byte[])` /
   `send(String)` queue input in call order, `close()` ends the stream and
   waits for the runtime to acknowledge it. Ending the stream does not
   signal EOF to the process — `Commands.closeStdin(pid)` does (see Known
   limitations for Kruise Agents). `Commands.sendSignal(pid, Signal)` sends
-  a signal to a process. The official SDK keeps `sendStdin` and
-  `closeStdin` on the command handle; here they sit on `Commands` next to
-  `sendInput`, since they address the process by PID.
+  a signal to a process. The official E2B Python SDK 2.68.0 offers `send_stdin`
+  and `close_stdin` on both `commands` and the command handle; this SDK keeps
+  them on `Commands` only, next to `sendInput`, since they address the process
+  by PID.
 - Java: `RunOptions.tag(String)` labels a command; `Commands.list()`
-  reports it back as `ProcessInfo.getTag()`.
+  reports it back as `ProcessInfo.getTag()`. (The official E2B Python SDK
+  2.68.0 has no `tag` parameter on `run()`; its `list()` reports the tag.)
 - Java: `ConnectOptions.onStdout` / `onStderr` — the reconnect callbacks of
   `connect(pid, ConnectOptions)`, the counterparts of `RunOptions.onStdout`
   / `onStderr`.
@@ -211,8 +229,8 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
 - Java: `Filesystem.rename(oldPath, newPath)` returns the `EntryInfo` of
   the renamed entry, like the Go `Filesystem.Rename`. `move` is kept as a
   deprecated alias (see Deprecated).
-- Java: snapshot and template management in the e2b package, aligned with
-  the official E2B SDK:
+- Java: snapshot and template management in the e2b package, following the
+  official E2B Python SDK 2.68.0:
   - `SandboxApi.createSnapshot(sandboxID[, name])`,
     `SandboxApi.listSnapshots(sandboxID[, nextToken, limit])` (paged, returns
     `SnapshotListResult` with `getSnapshots()` and `getNextToken()`) and
@@ -223,17 +241,20 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
     `SandboxNotFoundException`.
   - `TemplateApi(ConnectionConfig)`: `list()`, `getInfo(templateID)` and
     `delete(templateID)` for templates; `SandboxApi.deleteSnapshot` deletes
-    through the same endpoint.
+    through the same endpoint. The `Template` class of the official E2B
+    Python SDK 2.68.0 only builds templates, so the shape of `TemplateApi`
+    follows this SDK's conventions.
 - Java: `SandboxApi.updateNetwork(sandboxID, SandboxNetworkUpdateConfig)`,
-  the counterpart of the official `sandbox.updateNetwork`. The
-  configuration replaces the whole egress configuration: every call carries
+  the counterpart of `update_network` on `Sandbox` in the official E2B
+  Python SDK 2.68.0. The configuration replaces the whole egress
+  configuration: every call carries
   `rules`, so the layer-7 rules that are not repeated are removed. A
   missing sandbox is reported as `SandboxNotFoundException`; a 409 is
-  thrown as the generated `ApiException`. (The Go SDK of this repository
-  provides no wrapper — see Known limitations.)
-- Java: the new streams send the official `Keepalive-Ping-Interval` header
-  and stay alive with periodic pings while idle: PTY create/connect, the
-  input streams and the directory watch. See Changed for their time limits.
+  thrown as the generated `ApiException`.
+- Java: the new streams send the `Keepalive-Ping-Interval` header of the
+  official E2B Python SDK 2.68.0 (50 seconds) and stay alive with periodic
+  pings while idle: PTY create/connect, the input streams and the directory
+  watch. See Changed for their time limits.
 - Java: behavior tests for the additions above. `CommandsTest` (runtime/java
   and its embedded copy in e2b/java) grew to 42 cases — the callbacks of
   `runBackground` / `connect` fire without a wait, the tag is sent, and the
@@ -254,8 +275,8 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   the command streaming (the same steps 8 and 9 as the Go `e2b-example`),
   `SandboxFilesExample` `rename` and the directory watch (step 10), and
   `SandboxApiManagerExample` snapshots and templates (the same steps 11 and
-  12 as the Go `e2b-example`) and the network update (step 13, Java only —
-  the Go SDK has no wrapper for it).
+  12 as the Go `e2b-example`) and the network update (step 13, the same step
+  as in the Go `e2b-example`).
 - Go: `Commands.StreamRPC` field and `NewCommandsWithStreaming` constructor
   — the entry points for the streaming-client split behind the
   Start/ConnectToProcess migration (see Fixed). `Commands` now carries a
@@ -353,7 +374,7 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
 ### Changed
 
 - Go: the time limits of the new streams default to 60 seconds, as in the
-  official E2B SDK: `PtyCreateOpts.Timeout`, `PtyConnectOpts.Timeout`,
+  official E2B Python SDK 2.68.0: `PtyCreateOpts.Timeout`, `PtyConnectOpts.Timeout`,
   `StreamInputOpts.Timeout` and `WatchOpts.Timeout` apply 60s when left at
   zero, and a negative value disables the limit (the official SDKs take 0 for
   "no limit"; a zero `time.Duration` cannot be told apart from an unset option
@@ -390,7 +411,7 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   returns the same result or throws the same exception each time. The
   callbacks run on the handle's read thread: do not block them for long.
 - Java: the time limits of the new streams default to 60 seconds, as in the
-  official E2B SDK: `PtyCreateOptions.timeoutMs`, `PtyConnectOptions.timeoutMs`,
+  official E2B Python SDK 2.68.0: `PtyCreateOptions.timeoutMs`, `PtyConnectOptions.timeoutMs`,
   `StreamInputOpts.timeoutMs` and `WatchOptions.timeoutMs` apply 60s when
   left unset, `0` means no limit, and a negative value throws
   `IllegalArgumentException`. For `watchDir` this replaces the previous
@@ -410,14 +431,14 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   `CreateSandbox` already wraps the error with `"failed to create sandbox: "`, so the former additional prefix produced the doubled
   `"failed to create sandbox: failed to create sandbox: ..."` seen by
   callers. Callers matching on the error string see a single prefix now.
-- Go: `Filesystem.Rename` and `Filesystem.GetInfo` now return an error when
-  the server returns no information about the file or directory, instead of an
-  empty result. (The official Python SDK returns an empty file info in that
-  case.)
-- Java: `Filesystem.rename` and `Filesystem.getInfo` now throw a
-  `SandboxException` when the server returns no information about the file or
-  directory, instead of returning an empty result. (The official Python SDK
-  returns an empty file info in that case.)
+- Go: `Filesystem.Rename` and `Filesystem.GetInfo` return an empty `EntryInfo`
+  (`Type` is empty) when the server returns no information about the file or
+  directory, as the official E2B Python SDK 2.68.0 does, instead of failing on
+  the missing entry.
+- Java: `Filesystem.rename` and `Filesystem.getInfo` return an empty `EntryInfo`
+  (`getType()` is `null`) when the server returns no information about the
+  file or directory, as the official E2B Python SDK 2.68.0 does, instead of
+  throwing a `SandboxException`.
 - Go: `CommandHandle.Disconnect()` now has a dedicated error attribution. A
   `Wait` on a disconnected handle fails with `command stream disconnected; the
   process may still be running in the sandbox` instead of the generic
@@ -598,7 +619,8 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   interpreted as a whole). A future fix would carry an incremental
   `java.nio.charset.CharsetDecoder` across frames.
 - The existing `run`, `start` and `connect` requests do not yet send the
-  official SDK's `Keepalive-Ping-Interval` header; only the new streams do
+  `Keepalive-Ping-Interval` header that the official E2B Python SDK 2.68.0
+  also sends on them; only the new streams do
   (PTY create/connect, input streams, directory watch). Without periodic
   keepalive frames, an idle output stream (a long-running command producing no
   output) may be cut by an intermediate ingress/LB idle timeout (commonly
@@ -608,26 +630,32 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
 - Kruise Agents: `Commands.CloseStdin` (`Commands.closeStdin` in Java)
   requires the `CloseStdin` RPC in the envd running in the target sandbox.
   The community runtime build using `e2b-dev/infra` ref `2025.33` lacks this
-  RPC. The Go `e2b-example` verified that `cat` exits on EOF in one Kruise
-  Agents test deployment; this does not establish support for other
-  deployments. If envd lacks the RPC, the call fails without signalling EOF.
+  RPC (envd gained it on 2026-02-09, commit `01da054ac`). The Go
+  `e2b-example` verified that `cat` exits on EOF in one Kruise Agents test
+  deployment; this does not establish support for other deployments. If envd
+  lacks the RPC, the call fails without signalling EOF.
   Ending an input stream with `CommandInputHandle.Close` (`close()` in Java)
-  does not signal EOF, regardless of RPC support.
-- Go/Java: `WatchDir` / `watchDir` support neither the official
-  `include_entry` nor the official `allow_network_mounts` option.
+  does not signal EOF, regardless of RPC support. The official E2B Python SDK
+  2.68.0 also refuses the call when the envd version reported by the management
+  API is below 0.5.2; this SDK does not check that version, because Kruise
+  Agents reports a fixed value there (`0.2.10` for a sandbox, `0.1.1` for a
+  template) that does not follow the envd actually running in the sandbox.
+- Go/Java: `WatchDir` / `watchDir` support neither the `include_entry` nor
+  the `allow_network_mounts` option of the official E2B Python SDK 2.68.0.
 - Go/Java: the input streams have no request-timeout watchdog of their own:
   a `StreamInput` / `streamInput` call whose opening request is never
   answered is bounded only by the context passed to it (Go) or by the
   client-level HTTP timeouts (Java).
-- Go: no wrapper is provided for the official `updateNetwork`; the generated
-  `api.SandboxNetworkConfig` has no `egressProxy` field, so `egressProxy` cannot
-  be set through this SDK (Kruise Agents rejects it with 400 anyway).
+- Go: `egressProxy` cannot be set through this SDK — neither
+  `api.SandboxNetworkConfig` nor `SandboxNetworkUpdate` has such a field (Kruise
+  Agents rejects it with 400 anyway).
 - Kruise Agents: `allow_internet_access` is ignored by the network update
-  (`SandboxApi.updateNetwork` in Java); `allowOut`, `denyOut` and `rules` are
-  applied.
+  (`SandboxApi.UpdateNetwork` in Go, `SandboxApi.updateNetwork` in Java);
+  `allowOut`, `denyOut` and `rules` are applied.
 - Kruise Agents: `SandboxApi.DeleteSnapshot` and `TemplateApi.Delete` always
   return `true`, also when the snapshot or template does not exist (Kruise
   Agents answers 204 there; the E2B cloud answers 404, which gives `false`).
-  `TemplateApi.List` is not paginated, and reads through `/templates` where the
-  official SDK uses `/v2/templates`. The same holds for the Java
-  `deleteSnapshot`, `TemplateApi.delete` and `TemplateApi.list`.
+  `TemplateApi.List` is not paginated, and reads through `/templates`, the
+  route Kruise Agents serves (the official E2B API also serves
+  `/v2/templates`). The same holds for the Java `deleteSnapshot`,
+  `TemplateApi.delete` and `TemplateApi.list`.

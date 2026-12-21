@@ -183,7 +183,8 @@ e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
 | `Pause(ctx) (string, error)`           | 暂停                       |
 | `Kill(ctx) (bool, error)`              | 销毁                       |
 | `CreateSnapshot(ctx, opts...) (*SnapshotInfo, error)` | 为当前 sandbox 创建快照（见“快照”） |
-| `ListSnapshots(ctx, opts...) (*SnapshotListResult, error)` | 列出由当前 sandbox 创建的快照     |
+| `ListSnapshots(ctx, opts...)(*SnapshotListResult, error)` | 列出由当前 sandbox 创建的快照     |
+| `UpdateNetwork(ctx, network SandboxNetworkUpdate) error` | 替换当前 sandbox 的出网配置（见“更新网络配置”） |
 | `Close(ctx) error`                     | `Kill` 的别名，方便 `defer` 使用 |
 
 `Sandbox` 内嵌 `*runtime.Client`，暴露四个子模块：
@@ -218,6 +219,7 @@ e2b.WithDomain("example.com"),
 | `CreateSnapshot(ctx, sandboxID, opts ...CreateSnapshotOpts) (*SnapshotInfo, error)` | 为 sandbox 创建快照                 |
 | `ListSnapshots(ctx, opts ...ListSnapshotsOpts) (*SnapshotListResult, error)` | 列出快照，支持分页                       |
 | `DeleteSnapshot(ctx, snapshotID) (bool, error)`                                | 删除快照；快照不存在返回 `false, nil`            |
+| `UpdateNetwork(ctx, sandboxID, network SandboxNetworkUpdate) error`          | 替换出网配置；404 返回 `not found` 错误 |
 
 ### ListSandboxOpts
 
@@ -312,6 +314,26 @@ NextToken string // 下一页的游标，为空表示没有下一页
 - 创建快照只接受 `Name`，不支持官方的 `mode` 选项。
 - 在 Kruise Agents 上，删除不存在的快照同样返回成功，所以 `DeleteSnapshot` 在 Kruise Agents 上恒返回 `true`
   （E2B 官方云对此返回 404，对应 `false`）。
+
+### 更新网络配置
+
+`UpdateNetwork` 用于替换运行中 sandbox 的出网配置，与官方的 `sandbox.update_network` / `SandboxApi.update_network`
+对应。`Sandbox` 和 `SandboxApi` 上都可以调用。
+
+```go
+err := sb.UpdateNetwork(ctx, e2b.SandboxNetworkUpdate{
+    AllowOut: []string{"10.0.0.0/8"},
+    DenyOut:  []string{"10.1.0.0/16"},
+})
+err = api.UpdateNetwork(ctx, sandboxID, e2b.SandboxNetworkUpdate{
+    Rules: map[string][]e2b.SandboxNetworkRule{
+        "example.com": {{Transform: &e2b.SandboxNetworkTransform{Headers: map[string]string{"X-Token": "secret"}}}},
+    },
+})
+```
+
+出网配置被整份替换：没有给出的字段在服务端被清空。`Rules` 为 nil 时保留已有的规则，为空 map 时清空规则。
+sandbox 无法更新时返回 409。
 
 ### 模板 API（TemplateApi）
 
@@ -689,7 +711,8 @@ PTY 的输出是单一路径的字节流，投递给 `PtyCreateOpts.OnData` / `P
 | `WriteText(ctx, path, content string, user...) (*WriteInfo, error)` | 写入文件内容（文本）                     |
 | `WatchDir(ctx, path, onEvent, opts ...WatchOpts) (*WatchHandle, error)` | 监听目录变更，每发生一次变更调用一次 `onEvent` |
 
-服务端没有返回文件或目录的信息时，`Rename` 和 `GetInfo` 直接报错，而不是返回空结果。
+与官方 E2B Python SDK 2.68.0 一致：服务端没有返回文件或目录的信息时，`Rename` 和 `GetInfo` 返回空的 `EntryInfo`，
+不报错，此时 `EntryInfo.Type` 为空字符串。
 
 `WatchDir` 在后台 goroutine 中把目录的变更报告给回调，直到监听结束：
 
@@ -741,8 +764,8 @@ io.Copy(os.Stdout, rc)
 
 ## 与 E2B 官方的差异
 
-本 SDK 的 API 以官方 E2B SDK 为准。Kruise Agents 不支持的部分，在 Kruise Agents 上的表现如下（连接 E2B 官方云时，
-遵循官方行为）：
+本 SDK 的 API 以官方 E2B SDK 为准，本版本对照的是官方 E2B Python SDK 2.68.0。Kruise Agents 不支持的部分，在 Kruise Agents
+上的表现如下（连接 E2B 官方云时，遵循官方行为）：
 
 | 官方 SDK                                                    | 在 Kruise Agents 上的表现                                                                                      |
 |-------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------|
@@ -752,12 +775,14 @@ io.Copy(os.Stdout, rc)
 | `network.maskRequestHost`（`WithNetwork`）                    | 一旦设置，请求即返回 400                                                                                             |
 | `egressProxy`                                                | 一旦设置，请求即返回 400。本 SDK 无法设置它：`api.SandboxNetworkConfig` 没有对应的字段                                          |
 | `commands.closeStdin`（`Commands.CloseStdin`）                | 取决于沙箱中运行的 envd，见下文 |
-| `sandbox.updateNetwork` / `SandboxApi.updateNetwork`          | 本版本的 Go SDK 暂不提供封装                                                                                        |
+| `sandbox.updateNetwork`（`UpdateNetwork` 的 `allow_internet_access`）     | 该字段被忽略；`allowOut`、`denyOut` 和 `rules` 正常生效 |
 | Kruise Agents 上没有路由的端点（模板构建、`/v2/templates`、卷）          | 404                                                                                                            |
 
 - **`Commands.CloseStdin` 需要 envd 支持。** 在 Kruise Agents 上，能否调用取决于目标沙箱中运行的 envd 是否实现
   `CloseStdin` RPC。若未实现，调用会失败，不会向进程发送 EOF。无论是否支持该 RPC，使用
-  `CommandInputHandle.Close` 结束输入流都不会发送 EOF。
+  `CommandInputHandle.Close` 结束输入流都不会发送 EOF。官方 E2B Python SDK 2.68.0 还会在管理面上报的 envd 版本
+  低于 0.5.2 时直接报错。本 SDK 不做这项检查：Kruise Agents 上报的版本是固定值（sandbox 为 `0.2.10`，模板为
+  `0.1.1`），不随沙箱里实际运行的 envd 变化，按它检查会把所有 sandbox 都拒绝。
 - **新增流的时限默认 60 秒。** `PtyCreateOpts.Timeout`、`PtyConnectOpts.Timeout`、`StreamInputOpts.Timeout`
   和 `WatchOpts.Timeout` 采用官方默认值：零值即 60 秒，负值表示不限制（官方 SDK 用 0 表示“不限制”）。
   `RunOpts.Timeout` 与 `ConnectOpts.Timeout` 保持原有规则：零值表示不限制。

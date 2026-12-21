@@ -116,13 +116,19 @@ func (t *TemplateApi) Delete(ctx context.Context, templateID string) (bool, erro
 // of it (Kruise Agents reports "deleting" for a template being deleted), which
 // would fail the decoding of the whole response.
 func (t *TemplateApi) getJSON(ctx context.Context, resource string, out interface{}) error {
-	cfg := t.apiClient.GetConfig()
+	return sendManagementRequest(ctx, t.apiClient.GetConfig(), http.MethodGet, resource, nil, out)
+}
+
+// sendManagementRequest sends a request to the management API and decodes a
+// 2xx JSON body into out. It carries the API key and the other default headers
+// of the configuration, like the generated client does.
+func sendManagementRequest(ctx context.Context, cfg *api.Configuration, method, resource string, payload io.Reader, out interface{}) error {
 	baseURL, err := cfg.ServerURLWithContext(ctx, "")
 	if err != nil {
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+resource, nil)
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+resource, payload)
 	if err != nil {
 		return err
 	}
@@ -130,6 +136,9 @@ func (t *TemplateApi) getJSON(ctx context.Context, resource string, out interfac
 		req.Header.Set(name, value)
 	}
 	req.Header.Set("Accept", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 
 	resp, err := cfg.HTTPClient.Do(req)
 	if err != nil {
@@ -143,6 +152,9 @@ func (t *TemplateApi) getJSON(ctx context.Context, resource string, out interfac
 	}
 	if resp.StatusCode >= 300 {
 		return &statusError{code: resp.StatusCode, body: body}
+	}
+	if out == nil {
+		return nil
 	}
 
 	return json.Unmarshal(body, out)

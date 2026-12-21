@@ -287,6 +287,8 @@ func (f *Filesystem) Exists(ctx context.Context, path string) (bool, error) {
 }
 
 // GetInfo returns information about a file or directory.
+// As in the official E2B Python SDK 2.68.0, a runtime that reports no entry
+// yields an empty EntryInfo rather than an error.
 func (f *Filesystem) GetInfo(ctx context.Context, path string) (*EntryInfo, error) {
 	req := connect.NewRequest(&filesystem.StatRequest{Path: path})
 	f.setRPCHeaders(req)
@@ -295,11 +297,8 @@ func (f *Filesystem) GetInfo(ctx context.Context, path string) (*EntryInfo, erro
 	if err != nil {
 		return nil, fmt.Errorf("failed to get file info: %w", err)
 	}
-	if resp.Msg.Entry == nil {
-		return nil, fmt.Errorf("expected to receive information about the file or directory: %s", path)
-	}
 
-	info := convertEntryInfo(resp.Msg.Entry)
+	info := convertOptionalEntryInfo(resp.Msg.Entry)
 	return &info, nil
 }
 
@@ -317,6 +316,8 @@ func (f *Filesystem) Remove(ctx context.Context, path string) error {
 }
 
 // Rename renames/moves a file or directory.
+// As in the official E2B Python SDK 2.68.0, a runtime that reports no entry
+// yields an empty EntryInfo rather than an error.
 func (f *Filesystem) Rename(ctx context.Context, oldPath, newPath string) (*EntryInfo, error) {
 	req := connect.NewRequest(&filesystem.MoveRequest{
 		Source:      oldPath,
@@ -328,11 +329,8 @@ func (f *Filesystem) Rename(ctx context.Context, oldPath, newPath string) (*Entr
 	if err != nil {
 		return nil, fmt.Errorf("failed to rename: %w", err)
 	}
-	if resp.Msg.Entry == nil {
-		return nil, fmt.Errorf("expected to receive information about the moved object: %s -> %s", oldPath, newPath)
-	}
 
-	info := convertEntryInfo(resp.Msg.Entry)
+	info := convertOptionalEntryInfo(resp.Msg.Entry)
 	return &info, nil
 }
 
@@ -363,6 +361,15 @@ func mapFileType(ft filesystem.FileType) EntryType {
 	default:
 		return ""
 	}
+}
+
+// convertOptionalEntryInfo converts an entry the runtime may leave unset to an
+// empty EntryInfo.
+func convertOptionalEntryInfo(entry *filesystem.EntryInfo) EntryInfo {
+	if entry == nil {
+		return EntryInfo{}
+	}
+	return convertEntryInfo(entry)
 }
 
 func convertEntryInfo(entry *filesystem.EntryInfo) EntryInfo {

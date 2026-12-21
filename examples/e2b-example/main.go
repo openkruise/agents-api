@@ -123,6 +123,10 @@ func main() {
 	fmt.Println("\n--- Template Demo ---")
 	demonstrateTemplates(ctx, configOpts, template, snapshotID)
 
+	// ========== 13. Network Update Demo ==========
+	fmt.Println("\n--- Network Update Demo ---")
+	demonstrateNetworkUpdate(ctx, sb)
+
 	fmt.Println("\n========== Example completed ==========")
 }
 
@@ -1004,6 +1008,23 @@ func demonstrateTemplates(ctx context.Context, configOpts []sandbox.ConnectionCo
 	} else {
 		fmt.Printf("    Deleted %s: %v\n", snapshotID, deleted)
 	}
+}
+
+// demonstrateNetworkUpdate replaces the egress configuration of the sandbox.
+func demonstrateNetworkUpdate(ctx context.Context, sb *sandbox.Sandbox) {
+	// [1] Replace the egress configuration as a whole: the fields that are not
+	// given are cleared, so the allow list of the creation is gone after the
+	// call. Kruise Agents ignores allow_internet_access. A sandbox that cannot
+	// be updated answers 409.
+	fmt.Println("\n[1] Denying a destination range (Sandbox.UpdateNetwork)...")
+	err := sb.UpdateNetwork(ctx, sandbox.SandboxNetworkUpdate{
+		DenyOut: []string{"203.0.113.0/24"},
+	})
+	if err != nil {
+		fmt.Printf("    Error: %v\n", err)
+		return
+	}
+	fmt.Println("    Network updated: the egress configuration was replaced")
 }
 
 // demonstrateCodeInterpreter executes Python code in the sandbox via the

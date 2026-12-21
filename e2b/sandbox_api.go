@@ -1,7 +1,9 @@
 package e2b
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -430,6 +432,59 @@ func (s *SandboxApi) Pause(ctx context.Context, sandboxID string) (string, error
 	}
 
 	return sandboxID, nil
+}
+
+// SandboxNetworkUpdate describes the egress configuration that replaces the
+// current one of a sandbox, as SandboxNetworkUpdate does in the official E2B
+// Python SDK 2.68.0. The configuration is replaced as a whole: fields that are
+// left out are cleared on the server.
+type SandboxNetworkUpdate struct {
+	// AllowOut lists the destinations egress traffic may reach. Each entry is a
+	// CIDR block, an IP address or a domain name. Allowed entries take
+	// precedence over denied ones.
+	AllowOut []string `json:"allowOut,omitempty"`
+	// DenyOut lists the destinations egress traffic may not reach. Each entry is
+	// a CIDR block or an IP address.
+	DenyOut []string `json:"denyOut,omitempty"`
+	// Rules holds the per-domain transformations of egress requests. A nil map
+	// keeps the existing rules, an empty one clears them.
+	Rules map[string][]SandboxNetworkRule `json:"rules,omitempty"`
+	// AllowInternetAccess is ignored by Kruise Agents.
+	AllowInternetAccess *bool `json:"allow_internet_access,omitempty"`
+}
+
+// SandboxNetworkRule is one transformation applied to the egress requests of a domain.
+type SandboxNetworkRule struct {
+	// Transform describes the changes made to the requests.
+	Transform *SandboxNetworkTransform `json:"transform,omitempty"`
+}
+
+// SandboxNetworkTransform describes the changes made to the egress requests of a domain.
+type SandboxNetworkTransform struct {
+	// Headers maps header names to the values that replace the existing ones.
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
+// UpdateNetwork replaces the network configuration of a sandbox, as
+// sandbox.update_network does in the official E2B Python SDK 2.68.0.
+// Kruise Agents answers 409 when the sandbox cannot be updated.
+//
+// The generated client has no method for this endpoint, so the request is sent
+// directly, like the template reads.
+func (s *SandboxApi) UpdateNetwork(ctx context.Context, sandboxID string, network SandboxNetworkUpdate) error {
+	payload, err := json.Marshal(network)
+	if err != nil {
+		return fmt.Errorf("failed to update network: %w", err)
+	}
+	resource := "/sandboxes/" + url.PathEscape(sandboxID) + "/network"
+	if err := sendManagementRequest(ctx, s.apiClient.GetConfig(), http.MethodPut, resource, bytes.NewReader(payload), nil); err != nil {
+		if isErrorStatus(err, http.StatusNotFound) {
+			return fmt.Errorf("sandbox %s not found", sandboxID)
+		}
+		return fmt.Errorf("failed to update network: %w", err)
+	}
+
+	return nil
 }
 
 // CreateSandboxOpts contains options for creating a sandbox.

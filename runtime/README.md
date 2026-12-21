@@ -370,12 +370,15 @@ h2.Kill()
 
 ## Differences with the official E2B SDK
 
-The data-plane API follows the official E2B JS SDK. Where the two differ, or where a call behaves differently on
-Kruise Agents than on the E2B cloud:
+The data-plane API follows the official E2B JS SDK; the official Python SDK it is compared with in this version is
+2.68.0. Where the two differ, or where a call behaves differently on Kruise Agents than on the E2B cloud:
 
 - **`CloseStdin` requires envd support.** On Kruise Agents, availability depends on whether the envd running in
   the target sandbox implements the `CloseStdin` RPC. If it does not, the call fails without signalling EOF.
   Ending an input stream with `CommandInputHandle.Close` does not signal EOF, regardless of RPC support.
+  The official E2B Python SDK 2.68.0 also refuses the call when the envd version reported by the management API
+  is below 0.5.2. This SDK does not check a version: the one the management API reports is fixed on Kruise Agents
+  (`0.2.10` for a sandbox, `0.1.1` for a template) and does not follow the envd actually running in the sandbox.
 - **Time limits of the new streams default to 60 seconds.** `PtyCreateOpts.Timeout`, `PtyConnectOpts.Timeout`,
   `StreamInputOpts.Timeout` and `WatchOpts.Timeout` follow the official default: zero applies 60s, a negative value
   disables the limit (the official SDKs take 0 for "no limit"; in Go a zero `time.Duration` cannot be told apart
@@ -384,11 +387,11 @@ Kruise Agents than on the E2B cloud:
   directory watch. The existing `run`, `start` and `connect` requests do not send it yet.
 - **`WatchDir` takes neither `include_entry` nor `allow_network_mounts`**; the official SDK's two options are not
   supported.
-- **Compared with the official Python SDK:** its synchronous `send_input` takes a list of chunks in one call and
-  has no input stream object, and its synchronous `watch_dir` returns a handle to pull events from with
-  `get_new_events` instead of taking a callback. This SDK follows the JS SDK in both cases. Its `rename` returns an
-  empty file info instead of an error when the server returns none; here `Rename` and `GetInfo` fail with an error
-  in that case.
+- **Compared with the official Python SDK 2.68.0:** its synchronous `send_input` takes a list of chunks in one call
+  and has no input stream object, and its synchronous `watch_dir` returns a handle to pull events from with
+  `get_new_events` instead of taking a callback. This SDK follows the JS SDK in both cases. Its `rename` and
+  `get_info` return an empty file info instead of an error when the server returns none; `Rename` and `GetInfo` do
+  the same here.
 
 ---
 
@@ -414,8 +417,8 @@ the HTTP `/files` endpoint.
 | `WriteText(ctx, path, content string, user...) (*WriteInfo, error)` | Write file content (text)                                    |
 | `WatchDir(ctx, path, onEvent, opts ...WatchOpts) (*WatchHandle, error)` | Watch a directory for changes and call `onEvent` for each one |
 
-`Rename` and `GetInfo` return an error when the server does not return the information of the file or directory,
-instead of an empty result.
+As in the official E2B Python SDK 2.68.0, `Rename` and `GetInfo` return an empty `EntryInfo`, rather than an error,
+when the server does not return the information of the file or directory. The `Type` of that entry is empty.
 
 ### Directory Watching
 
