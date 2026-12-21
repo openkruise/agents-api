@@ -54,6 +54,8 @@ try (sandbox) {
 - [Run as User](src/main/java/io/openkruise/agents/client/examples/SandboxRunAsUserExample.java)
 - [Files](src/main/java/io/openkruise/agents/client/examples/SandboxFilesExample.java)
 - [Code Interpreter](src/main/java/io/openkruise/agents/client/examples/SandboxCodeInterpreterExample.java)
+- [Volume Management](src/main/java/io/openkruise/agents/client/examples/SandboxVolumeExample.java)
+- [Volume subPath Mounts](src/main/java/io/openkruise/agents/client/examples/SandboxVolumeSubPathExample.java)
 
 ## Environment Variables
 
@@ -61,3 +63,5 @@ try (sandbox) {
 |---------------|---------------------------------------------|
 | `E2B_API_KEY` | API key for authentication                  |
 | `E2B_DOMAIN`  | E2B API domain (default: `your.domain.com`) |
+
+The volume examples read more variables: `E2B_TEMPLATE` and the `E2B_VOLUME_*` options are listed in the [Volume section](src/main/java/io/openkruise/agents/client/e2b/README.md#8-volume-management-volumeapi) of the package README, and `E2B_PROTOCOL`, `E2B_SCHEME` and `SSL_CERT_FILE` in the javadoc of the examples.

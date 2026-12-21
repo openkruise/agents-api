@@ -333,32 +333,88 @@ func volumeStatusOK(resp *http.Response) bool {
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
-// volumeHTTPError converts a non-2xx response into the official error
-// mapping: 401/429/503 map to AuthenticationError, RateLimitError and
-// ServiceBusyError, everything else to VolumeError with a
-// "<status>: <message>" message.
+// volumeHTTPError converts a non-2xx response into the error mapping of the
+// official Python SDK (handle_api_exception, e2b 2.68.0): 401, 429 and 503 map
+// to AuthenticationError, RateLimitError and ServiceBusyError with a fixed
+// text prefixed by the status, everything else to VolumeError with a
+// "<status>: <message|body>" message. The body is used as text: e2b 2.68.0
+// keeps it as bytes and renders a Python bytes literal there instead, such
+// as b'not json', which is not replicated.
 func volumeHTTPError(resp *http.Response) error {
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	content := string(body)
-	var payload struct {
-		Message string `json:"message"`
-	}
-	if json.Unmarshal(body, &payload) == nil && payload.Message != "" {
-		content = payload.Message
-	} else if strings.TrimSpace(content) == "" {
-		// Official: the status text only (response.statusText), without the code.
-		if content = http.StatusText(resp.StatusCode); content == "" {
-			content = resp.Status
-		}
+	message, truthy, ok := volumeErrorMessage(body)
+	if ok {
+		content = message
 	}
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
-		return &AuthenticationError{Message: "Unauthorized, please check your credentials. - " + content}
+		text := "401: Unauthorized, please check your credentials."
+		if truthy {
+			text += " - " + content
+		}
+		return &AuthenticationError{Message: text}
 	case http.StatusTooManyRequests:
-		return &RateLimitError{Message: "Rate limit exceeded, please try again later - " + content}
+		text := "429: Rate limit exceeded, please try again later."
+		if truthy {
+			text += " - " + content
+		}
+		return &RateLimitError{Message: text}
 	case http.StatusServiceUnavailable:
-		return &ServiceBusyError{Message: "Service temporarily unavailable, please retry - " + content}
+		text := "503: Service temporarily unavailable, please retry."
+		if truthy {
+			text += " - " + content
+		}
+		return &ServiceBusyError{Message: text}
 	}
 	return &VolumeError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("%d: %s", resp.StatusCode, content)}
+}
+
+// volumeErrorMessage returns the "message" member of a JSON object body the
+// way the official Python SDK renders it, an f-string of the decoded value:
+// text is that rendering and truthy tells whether the SDK's "if message"
+// holds. ok is false when the member is absent or null, or the body is not a
+// JSON object, which makes the SDK fall back to the raw body. Python prints
+// its own repr of objects and arrays; they are rendered as JSON here, with
+// the keys of an object sorted and without HTML escaping, so that "<", ">"
+// and "&" stay as they are like in the Java client.
+func volumeErrorMessage(body []byte) (text string, truthy, ok bool) {
+	var object map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if decoder.Decode(&object) != nil {
+		return "", false, false
+	}
+	value, present := object["message"]
+	if !present || value == nil {
+		return "", false, false
+	}
+	switch v := value.(type) {
+	case string:
+		return v, v != "", true
+	case json.Number:
+		number, err := v.Float64()
+		return v.String(), err != nil || number != 0, true
+	case bool:
+		if v {
+			return "True", true, true
+		}
+		return "False", false, true
+	case map[string]any:
+		return renderJSON(v), len(v) > 0, true
+	case []any:
+		return renderJSON(v), len(v) > 0, true
+	}
+	return "", false, false
+}
+
+// renderJSON marshals a decoded object or array for an error message. The
+// encoder appends a newline, which is dropped.
+func renderJSON(v any) string {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	_ = encoder.Encode(v)
+	return strings.TrimSuffix(buffer.String(), "\n")
 }

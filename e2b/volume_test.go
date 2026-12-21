@@ -126,6 +126,9 @@ func TestVolumeApiLifecycle(t *testing.T) {
 	if notFound.StatusCode != http.StatusNotFound {
 		t.Errorf("status = %d", notFound.StatusCode)
 	}
+	if notFound.Message != "Volume missing not found" {
+		t.Errorf("message = %q, want no \"404: \" prefix", notFound.Message)
+	}
 	if base, ok := AsVolumeError(err); !ok || base.StatusCode != http.StatusNotFound {
 		t.Errorf("AsVolumeError = %v, %v", base, ok)
 	}
@@ -134,6 +137,9 @@ func TestVolumeApiLifecycle(t *testing.T) {
 	_, err = api.Connect(ctx, "missing")
 	if !errors.As(err, &notFound) {
 		t.Fatalf("Connect missing error = %v, want VolumeNotFoundError", err)
+	}
+	if notFound.Message != "Volume missing not found" {
+		t.Errorf("message = %q, want no \"404: \" prefix", notFound.Message)
 	}
 }
 
@@ -349,7 +355,15 @@ func TestVolumeNilConfigDefaults(t *testing.T) {
 	}
 }
 
+// The mapping of the official Python SDK (handle_api_exception, e2b 2.68.0).
 func TestVolumeApiErrorMapping(t *testing.T) {
+	volumeError := func(want string) func(error) bool {
+		return func(err error) bool {
+			var e *VolumeError
+			var notFound *VolumeNotFoundError
+			return errors.As(err, &e) && e.Message == want && !errors.As(err, &notFound)
+		}
+	}
 	cases := []struct {
 		status int
 		body   string
@@ -357,24 +371,55 @@ func TestVolumeApiErrorMapping(t *testing.T) {
 	}{
 		{http.StatusUnauthorized, `{"code":401,"message":"bad key"}`, func(err error) bool {
 			var e *AuthenticationError
-			return errors.As(err, &e) && e.Message == "Unauthorized, please check your credentials. - bad key"
+			return errors.As(err, &e) && e.Message == "401: Unauthorized, please check your credentials. - bad key"
+		}},
+		// An absent, null or falsy message leaves the fixed text alone.
+		{http.StatusUnauthorized, ``, func(err error) bool {
+			var e *AuthenticationError
+			return errors.As(err, &e) && e.Message == "401: Unauthorized, please check your credentials."
+		}},
+		{http.StatusUnauthorized, `{"message":null}`, func(err error) bool {
+			var e *AuthenticationError
+			return errors.As(err, &e) && e.Message == "401: Unauthorized, please check your credentials."
+		}},
+		{http.StatusUnauthorized, `{"message":""}`, func(err error) bool {
+			var e *AuthenticationError
+			return errors.As(err, &e) && e.Message == "401: Unauthorized, please check your credentials."
 		}},
 		{http.StatusTooManyRequests, ``, func(err error) bool {
 			var e *RateLimitError
-			return errors.As(err, &e)
+			return errors.As(err, &e) && e.Message == "429: Rate limit exceeded, please try again later."
+		}},
+		{http.StatusTooManyRequests, `{"message":"slow down"}`, func(err error) bool {
+			var e *RateLimitError
+			return errors.As(err, &e) && e.Message == "429: Rate limit exceeded, please try again later. - slow down"
+		}},
+		// 503 maps to a dedicated type, with a fixed text like 401 and 429.
+		{http.StatusServiceUnavailable, `{"message":"busy"}`, func(err error) bool {
+			var e *ServiceBusyError
+			return errors.As(err, &e) && e.Message == "503: Service temporarily unavailable, please retry. - busy"
 		}},
 		{http.StatusServiceUnavailable, ``, func(err error) bool {
 			var e *ServiceBusyError
-			return errors.As(err, &e)
+			return errors.As(err, &e) && e.Message == "503: Service temporarily unavailable, please retry."
 		}},
-		{http.StatusInternalServerError, `{"message":"boom"}`, func(err error) bool {
-			var e *VolumeError
-			return errors.As(err, &e) && e.Message == "500: boom" && e.StatusCode == 500
+		{http.StatusServiceUnavailable, `{"message":null}`, func(err error) bool {
+			var e *ServiceBusyError
+			return errors.As(err, &e) && e.Message == "503: Service temporarily unavailable, please retry."
 		}},
-		{http.StatusBadRequest, `not json`, func(err error) bool {
-			var e *VolumeError
-			return errors.As(err, &e) && e.Message == "400: not json"
-		}},
+		{http.StatusInternalServerError, `{"message":"boom"}`, volumeError("500: boom")},
+		// Without a message the raw body is used, with no status text fallback.
+		{http.StatusInternalServerError, ``, volumeError("500: ")},
+		{http.StatusInternalServerError, `{"message":null}`, volumeError(`500: {"message":null}`)},
+		{http.StatusBadRequest, `not json`, volumeError("400: not json")},
+		// A present message is rendered whatever its value.
+		{http.StatusBadRequest, `{"message":""}`, volumeError("400: ")},
+		{http.StatusBadRequest, `{"message":42}`, volumeError("400: 42")},
+		{http.StatusBadRequest, `{"message":true}`, volumeError("400: True")},
+		{http.StatusBadRequest, `{"message":{"a":1}}`, volumeError(`400: {"a":1}`)},
+		// Object keys are sorted and "<" is not escaped.
+		{http.StatusBadRequest, `{"message":{"b":"<","a":1}}`, volumeError(`400: {"a":1,"b":"<"}`)},
+		{http.StatusBadRequest, `{"message":[1,2]}`, volumeError("400: [1,2]")},
 	}
 	for _, tc := range cases {
 		cfg, mux := newVolumeTestServer(t)
@@ -384,7 +429,31 @@ func TestVolumeApiErrorMapping(t *testing.T) {
 		})
 		_, err := NewVolumeApi(cfg).Create(context.Background(), "v")
 		if err == nil || !tc.check(err) {
-			t.Errorf("status %d: error = %v", tc.status, err)
+			t.Errorf("status %d body %s: error = %v", tc.status, tc.body, err)
+		}
+	}
+}
+
+// Only the routes addressed by a volume ID report a 404 as
+// VolumeNotFoundError; on Create and List it is a plain VolumeError.
+func TestVolumeApiNotFoundOffIDRoutes(t *testing.T) {
+	cfg, mux := newVolumeTestServer(t)
+	mux.HandleFunc("/volumes", func(w http.ResponseWriter, r *http.Request) {
+		respondJSON(t, w, http.StatusNotFound, `{"message":"no route"}`)
+	})
+	api := NewVolumeApi(cfg)
+	for name, call := range map[string]func() error{
+		"Create": func() error { _, err := api.Create(context.Background(), "v"); return err },
+		"List":   func() error { _, err := api.List(context.Background()); return err },
+	} {
+		err := call()
+		var e *VolumeError
+		var notFound *VolumeNotFoundError
+		if !errors.As(err, &e) || e.StatusCode != 404 || e.Message != "404: no route" {
+			t.Errorf("%s: error = %v, want *VolumeError 404: no route", name, err)
+		}
+		if errors.As(err, &notFound) {
+			t.Errorf("%s: error = %v, want no *VolumeNotFoundError", name, err)
 		}
 	}
 }
