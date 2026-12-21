@@ -396,8 +396,9 @@ func (h *CommandHandle) deliverPty(out []byte) {
 // You can reconnect using Commands.ConnectToProcess.
 //
 // The command keeps running in the sandbox and a blocked Wait fails with an
-// error. Output callbacks stop being invoked once Disconnect returns; the
-// stream itself is released by the read goroutine.
+// error. Output that arrives after Disconnect is not dispatched; a callback
+// that has already started may still run to completion. The stream itself is
+// released by the read goroutine.
 func (h *CommandHandle) Disconnect() {
 	h.disconnected.Store(true)
 	h.cancel()
@@ -411,7 +412,9 @@ func (h *CommandHandle) cancel() {
 	}
 }
 
-// Kill kills the command using SIGKILL.
+// Kill kills the command using SIGKILL. It calls the kill function the handle
+// was created with; a handle built by NewCommandHandle or
+// NewCommandHandleFromConnect with a nil kill function panics here.
 func (h *CommandHandle) Kill() bool {
 	return h.handleKill()
 }

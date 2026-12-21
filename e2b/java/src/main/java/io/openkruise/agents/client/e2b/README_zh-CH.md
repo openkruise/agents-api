@@ -128,6 +128,7 @@ Sandbox sandbox=api.create("code-interpreter");
 | `getRuntimeClient()` | 底层 `RuntimeClient`          |
 | `createSnapshot(String name)` / `createSnapshot()` | 为当前 sandbox 创建快照（`SnapshotInfo`） |
 | `listSnapshots()`    | 列出当前 sandbox 的快照（`SnapshotListResult`）  |
+| `listSnapshots(String nextToken, Integer limit)` | 分页列出当前 sandbox 的快照；`nextToken` 为下一页游标，`limit` 为每页条数（最多 100）  |
 | `close()`            | 关闭连接（支持 try-with-resources） |
 
 ### 快照（Snapshots）
@@ -149,9 +150,10 @@ SnapshotInfo snapshot=api.createSnapshot(sandboxID,"my-snapshot");
     boolean deleted=api.deleteSnapshot(snapshotID);
 ```
 
-`SnapshotInfo` 提供 `getSnapshotID()` 和 `getNames()`；`SnapshotListResult` 提供 `getSnapshots()`（`List<SnapshotInfo>`）和 `getNextToken()`。在 `Sandbox` 上，`sandbox.createSnapshot(name)` 与 `sandbox.listSnapshots()` 始终限定于该 sandbox。
+`SnapshotInfo` 提供 `getSnapshotID()` 和 `getNames()`；`SnapshotListResult` 提供 `getSnapshots()`（`List<SnapshotInfo>`）和 `getNextToken()`。在 `Sandbox` 上，`sandbox.createSnapshot(name)`、`sandbox.listSnapshots()` 与 `sandbox.listSnapshots(nextToken, limit)` 始终限定于该 sandbox。管理面每页最多返回 100 条快照，把 `getNextToken()` 作为 `nextToken` 传入即可读取下一页。创建快照只接受名称，不支持官方的 `mode` 选项；但 Kruise Agents 并不使用该名称：快照只以 ID 标识，`getNames()` 返回空列表。
 
 - 创建快照只接受名称，不支持官方的 `mode` 选项。
+- 不支持官方 `list_snapshots` 的 `name` 过滤：Kruise Agents 不按名称过滤快照。
 - 在 Kruise Agents 上，删除不存在的快照同样返回成功，因此 `deleteSnapshot` 在那里恒返回 `true`（E2B 云返回 404，得到 `false`）。
 
 ### 模板 API（TemplateApi）
@@ -185,7 +187,7 @@ api.updateNetwork(sandboxID,new SandboxNetworkUpdateConfig()
     .allowOut(Arrays.asList("10.0.0.0/8"))); // 整份出网配置被替换
 ```
 
-`SandboxNetworkUpdateConfig`（生成模型，位于 `io.openkruise.agents.client.e2b.api.models`）包含 `allowOut`、`denyOut`、`rules` 和 `allowInternetAccess`。每次调用都会携带 `rules`，因此未重复传入的七层规则会被移除。sandbox 无法更新时返回 409，以 `ApiException` 抛出。在 Kruise Agents 上，`allowInternetAccess` 会被忽略（见第八节）。
+`SandboxNetworkUpdateConfig`（生成模型，位于 `io.openkruise.agents.client.e2b.api.models`）包含 `allowOut`、`denyOut`、`rules` 和 `allowInternetAccess`。每次调用都会携带 `rules`，因此未重复传入的七层规则会被移除。Kruise Agents 在 sandbox 仍在创建中时返回 409，在 sandbox 不存在或处于不允许更新的状态时返回 404，配置无效时返回 400，均以 `ApiException` 抛出。在 Kruise Agents 上，`allowInternetAccess` 仅对以网络策略注解创建的 sandbox 生效（见第八节）。
 
 ---
 
@@ -821,15 +823,18 @@ RuntimeConfig config=new RuntimeConfig.Builder()
 | `network.maskRequestHost`（`SandboxNetworkConfig`）              | 一旦设置即返回 400                                                                               |
 | `egressProxy`                                                   | 一旦设置即返回 400。本 SDK 无法设置它：`SandboxNetworkConfig` 没有该字段 |
 | `commands.closeStdin`（`Commands.closeStdin`）                    | 取决于沙箱中运行的 envd，见下文 |
-| `sandbox.updateNetwork`（`allowInternetAccess`）                 | 该字段被忽略；`allowOut`、`denyOut` 和 `rules` 正常生效                                                 |
-| Kruise Agents 上没有路由的端点（模板构建、`/v2/templates`、卷内容操作） | 404                                                                                          |
+| `sandbox.updateNetwork`（`allowInternetAccess`）                 | 仅对以网络策略注解创建的 sandbox 生效，走旧 TrafficPolicy 后端的 sandbox 会忽略该字段；`allowOut`、`denyOut` 和 `rules` 在两种情况下都正常生效 |
+| Kruise Agents 上没有路由的端点（卷内容操作） | 404                                                                                          |
 
 - **`Commands.closeStdin` 需要 envd 支持。** 在 Kruise Agents 上，能否调用取决于目标沙箱中运行的 envd 是否实现 `CloseStdin` RPC。若未实现，调用会失败，不会向进程发送 EOF。无论是否支持该 RPC，使用 `CommandInputHandle.close` 结束输入流都不会发送 EOF。官方 E2B Python SDK 2.68.0 还会在管理面上报的 envd 版本低于 0.5.2 时直接报错。本 SDK 不做这项检查：Kruise Agents 上报的版本是固定值（sandbox 为 `0.2.10`，模板为 `0.1.1`），不随沙箱里实际运行的 envd 变化，按它检查会把所有 sandbox 都拒绝。
 - **`sendInput`、`closeStdin` 和 `streamInput` 是 `Commands` 的方法**（PTY 上是 `Pty` 的方法），按 PID 寻址；官方 SDK 把它们放在命令句柄上。`sendSignal` 同理。
+- **`connect` 与 `Pty.connect` 会校验运行时返回的 PID。** 返回的 PID 与请求的不一致时调用失败；Go SDK 则以运行时返回的 PID 为准。只有运行时把流挂到了另一个进程上时两者才有差别。
 - **新增流的默认时限为 60 秒。** `PtyCreateOptions.timeoutMs`、`PtyConnectOptions.timeoutMs`、`StreamInputOpts.timeoutMs` 和 `WatchOptions.timeoutMs` 遵循官方默认值：不设置即 60 秒，`0` 表示不限制，负数抛出 `IllegalArgumentException`（官方 SDK 以 0 表示“不限制”）。`RunOptions.timeoutMs` 和 `ConnectOptions.timeoutMs` 保持原有规则：不设置或 0 表示不限制。
+- **新增流的 `requestTimeoutMs(0)` 表示禁用等待。** `PtyCreateOptions.requestTimeoutMs`、`PtyConnectOptions.requestTimeoutMs` 和 `WatchOptions.requestTimeoutMs` 与 `RunOptions` 规则一致：不设置回落到客户端级请求超时，`0` 禁用等待，负数抛出 `IllegalArgumentException`。Go SDK 与此不同：那边 `RequestTimeout` 没有可以禁用等待的取值，零值和负值都回落到客户端级请求超时。
 - **`Keepalive-Ping-Interval` 只在新增的流上发送**：PTY 创建/连接、输入流和目录监听。既有的 `run`、`runBackground` 和 `connect` 请求暂不发送。
 - **`watchDir` 不支持 `include_entry` 与 `allow_network_mounts`。**
-- **快照与模板。** 在 Kruise Agents 上，`deleteSnapshot` 和 `TemplateApi.delete` 恒返回 `true`，即使快照或模板不存在。`TemplateApi.list` 一次返回全部模板，因为 Kruise Agents 不对模板分页。`list` 和 `getInfo` 读取的是 `/templates`，官方 SDK 使用 `/v2/templates`。创建快照只接受名称，不支持官方的 `mode`。对不存在的 sandbox 调用 `listSnapshots`，两端均抛出 `SandboxNotFoundException`。
+- **快照与模板。** 在 Kruise Agents 上，`deleteSnapshot` 和 `TemplateApi.delete` 恒返回 `true`，即使快照或模板不存在。`TemplateApi.list` 一次返回全部模板，因为 Kruise Agents 不对模板分页。`list` 和 `getInfo` 读取的是 `/templates`，官方 SDK 使用 `/v2/templates`。创建快照只接受名称，不支持官方的 `mode`。对没有快照或不存在的 sandbox 调用 `listSnapshots` 返回空列表：Kruise Agents 对此返回 200，与 Go SDK 一致。
+- **模板构建与 `/v2/templates` 本 SDK 暂未封装。** Kruise Agents master 已提供这些路由（模板预留与构建、构建状态、文件上传、分页的 `GET /v2/templates`、模板别名）；不含这些路由的 Kruise Agents 版本返回 404。`TemplateApi` 仍读取 `/templates`。
 
 ---
 

@@ -30,7 +30,7 @@ public class SnapshotInfo {
         return snapshotID;
     }
 
-    /** Returns the full names of the snapshot template; empty when it has none. */
+    /** Returns the full names of the snapshot template; Kruise Agents currently always returns an empty list. */
     public List<String> getNames() {
         return names;
     }

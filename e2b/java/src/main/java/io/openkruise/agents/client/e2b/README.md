@@ -131,6 +131,7 @@ Sandbox sandbox=api.create("code-interpreter");
 | `getRuntimeClient()` | Underlying `RuntimeClient`                     |
 | `createSnapshot(String name)` / `createSnapshot()` | Create a snapshot of this sandbox (`SnapshotInfo`) |
 | `listSnapshots()`    | List the snapshots of this sandbox (`SnapshotListResult`) |
+| `listSnapshots(String nextToken, Integer limit)` | One page of the snapshots of this sandbox; `nextToken` is the cursor of the next page, `limit` the page size (at most 100) |
 | `close()`            | Close connection (supports try-with-resources) |
 
 ### Snapshots
@@ -154,10 +155,13 @@ SnapshotInfo snapshot=api.createSnapshot(sandboxID,"my-snapshot");
 ```
 
 `SnapshotInfo` carries `getSnapshotID()` and `getNames()`; `SnapshotListResult` carries `getSnapshots()`
-(`List<SnapshotInfo>`) and `getNextToken()`. On a `Sandbox`, `sandbox.createSnapshot(name)` and
-`sandbox.listSnapshots()` are always scoped to that sandbox.
+(`List<SnapshotInfo>`) and `getNextToken()`. On a `Sandbox`, `sandbox.createSnapshot(name)`,
+`sandbox.listSnapshots()` and `sandbox.listSnapshots(nextToken, limit)` are always scoped to that sandbox. The
+management API returns at most 100 snapshots per page; pass `getNextToken()` as `nextToken` to read the next page.
 
-- Only the name of the snapshot is accepted; the official `mode` option is not supported.
+- Only the name of the snapshot is accepted; the official `mode` option is not supported. Kruise Agents does not use
+  the name, though: a snapshot is identified by its ID only, and `getNames()` returns an empty list.
+- The `name` filter of the official `list_snapshots` is not supported: Kruise Agents does not filter snapshots by name.
 - On Kruise Agents, deleting a snapshot that does not exist also succeeds, so `deleteSnapshot` always returns
   `true` there (the E2B cloud answers 404, which gives `false`).
 
@@ -200,8 +204,9 @@ api.updateNetwork(sandboxID,new SandboxNetworkUpdateConfig()
 
 `SandboxNetworkUpdateConfig` (generated model, `io.openkruise.agents.client.e2b.api.models`) has `allowOut`,
 `denyOut`, `rules` and `allowInternetAccess`. Each call sends `rules`, so the layer-7 rules that are not repeated
-are removed. A sandbox that cannot be updated answers 409, thrown as `ApiException`. On Kruise Agents,
-`allowInternetAccess` is ignored (see section 8).
+are removed. Kruise Agents answers 409 while the sandbox is still being created, 404 when it does not exist or is not
+in a state that allows the update, and 400 for an invalid configuration, each thrown as `ApiException`. On Kruise Agents,
+`allowInternetAccess` applies only to sandboxes created with the network-policy annotation (see section 8).
 
 ---
 
@@ -869,8 +874,8 @@ What Kruise Agents does not support behaves as follows there (against the E2B cl
 | `network.maskRequestHost` (`SandboxNetworkConfig`)              | Rejected with 400 as soon as it is set                                                                               |
 | `egressProxy`                                                   | Rejected with 400 as soon as it is set. It cannot be set through this SDK: `SandboxNetworkConfig` has no such field |
 | `commands.closeStdin` (`Commands.closeStdin`)                    | Depends on the sandbox's envd — see below |
-| `sandbox.updateNetwork` (`allowInternetAccess`)                 | The field is ignored; `allowOut`, `denyOut` and `rules` are applied                                                 |
-| Endpoints without a route on Kruise Agents (template builds, `/v2/templates`, and volume content operations) | 404                                                                                          |
+| `sandbox.updateNetwork` (`allowInternetAccess`)                 | Applied only to sandboxes created with the network-policy annotation; ignored on sandboxes managed through the legacy TrafficPolicy backend. `allowOut`, `denyOut` and `rules` are applied in both cases |
+| Endpoints without a route on Kruise Agents (volume content operations) | 404                                                                                          |
 
 - **`Commands.closeStdin` requires envd support.** On Kruise Agents, availability depends on whether the envd running
   in the target sandbox implements the `CloseStdin` RPC. If it does not, the call fails without signalling EOF.
@@ -881,11 +886,19 @@ What Kruise Agents does not support behaves as follows there (against the E2B cl
   would reject every sandbox.
 - **`sendInput`, `closeStdin` and `streamInput` are methods of `Commands`** (and of `Pty` for a PTY) that take the
   PID; the official SDK keeps them on the command handle. The same goes for `sendSignal`.
+- **`connect` and `Pty.connect` check the PID the runtime returns.** They fail when it differs from the requested PID;
+  the Go SDK takes the PID returned by the runtime instead. The two differ only when the runtime attaches the stream
+  to another process than the requested one.
 - **The time limits of the new streams default to 60 seconds.** `PtyCreateOptions.timeoutMs`,
   `PtyConnectOptions.timeoutMs`, `StreamInputOpts.timeoutMs` and `WatchOptions.timeoutMs` follow the official
   default: unset applies 60s, `0` means no limit, a negative value throws `IllegalArgumentException` (the official
   SDKs take 0 for "no limit"). `RunOptions.timeoutMs` and `ConnectOptions.timeoutMs` keep their own rule: unset or
   zero means no limit.
+- **`requestTimeoutMs(0)` of the new streams disables the wait.** `PtyCreateOptions.requestTimeoutMs`,
+  `PtyConnectOptions.requestTimeoutMs` and `WatchOptions.requestTimeoutMs` follow the `RunOptions` rule: unset falls
+  back to the client-level request timeout, `0` disables the wait and a negative value throws
+  `IllegalArgumentException`. The Go SDK differs: there `RequestTimeout` has no value that disables the wait; zero and
+  a negative value fall back to the client-level request timeout.
 - **`Keepalive-Ping-Interval` is sent on the new streams only**: PTY create/connect, the input streams and the
   directory watch. The existing `run`, `runBackground` and `connect` requests do not send it yet.
 - **`watchDir` takes neither `include_entry` nor `allow_network_mounts`.**
@@ -893,7 +906,10 @@ What Kruise Agents does not support behaves as follows there (against the E2B cl
   also when the snapshot or template does not exist. `TemplateApi.list` returns every template in one call, as
   Kruise Agents does not paginate templates. `list` and `getInfo` read through `/templates`, where the official SDK
   uses `/v2/templates`. Snapshot creation takes a name only, not the official `mode`. `listSnapshots` of a sandbox
-  that does not exist throws `SandboxNotFoundException` on both sides.
+  that has no snapshots, or does not exist, returns an empty list: Kruise Agents answers 200 there, like the Go SDK.
+- **Template builds and `/v2/templates` are not wrapped by this SDK.** Kruise Agents master serves these routes
+  (template reserve and build, build status, file upload, the paginated `GET /v2/templates` and template aliases);
+  Kruise Agents versions without them answer 404. `TemplateApi` keeps reading `/templates`.
 
 ---
 

@@ -311,7 +311,8 @@ NextToken string // 下一页的游标，为空表示没有下一页
 }
 ```
 
-- 创建快照只接受 `Name`，不支持官方的 `mode` 选项。
+- 创建快照只接受 `Name`，不支持官方的 `mode` 选项。但 Kruise Agents 并不使用该名称：快照只以 `SnapshotID`
+  标识，返回结果里的 `Names` 为空。
 - 在 Kruise Agents 上，删除不存在的快照同样返回成功，所以 `DeleteSnapshot` 在 Kruise Agents 上恒返回 `true`
   （E2B 官方云对此返回 404，对应 `false`）。
 
@@ -333,7 +334,8 @@ err = api.UpdateNetwork(ctx, sandboxID, e2b.SandboxNetworkUpdate{
 ```
 
 出网配置被整份替换：没有给出的字段在服务端被清空。`Rules` 为 nil 时保留已有的规则，为空 map 时清空规则。
-sandbox 无法更新时返回 409。
+Kruise Agents 在 sandbox 仍在创建中时返回 409，在 sandbox 不存在或处于不允许更新的状态时返回 404，
+配置无效时返回 400。
 
 ### 模板 API（TemplateApi）
 
@@ -781,8 +783,8 @@ io.Copy(os.Stdout, rc)
 | `network.maskRequestHost`（`WithNetwork`）                    | 一旦设置，请求即返回 400                                                                                             |
 | `egressProxy`                                                | 一旦设置，请求即返回 400。本 SDK 无法设置它：`api.SandboxNetworkConfig` 没有对应的字段                                          |
 | `commands.closeStdin`（`Commands.CloseStdin`）                | 取决于沙箱中运行的 envd，见下文 |
-| `sandbox.updateNetwork`（`UpdateNetwork` 的 `allow_internet_access`）     | 该字段被忽略；`allowOut`、`denyOut` 和 `rules` 正常生效 |
-| Kruise Agents 上没有路由的端点（模板构建、`/v2/templates`、卷内容操作）          | 404                                                                                                            |
+| `sandbox.updateNetwork`（`UpdateNetwork` 的 `allow_internet_access`）     | 仅对以网络策略注解创建的 sandbox 生效，走旧 TrafficPolicy 后端的 sandbox 会忽略该字段；`allowOut`、`denyOut` 和 `rules` 在两种情况下都正常生效 |
+| Kruise Agents 上没有路由的端点（卷内容操作）          | 404                                                                                                            |
 
 - **`Commands.CloseStdin` 需要 envd 支持。** 在 Kruise Agents 上，能否调用取决于目标沙箱中运行的 envd 是否实现
   `CloseStdin` RPC。若未实现，调用会失败，不会向进程发送 EOF。无论是否支持该 RPC，使用
@@ -792,9 +794,14 @@ io.Copy(os.Stdout, rc)
 - **新增流的时限默认 60 秒。** `PtyCreateOpts.Timeout`、`PtyConnectOpts.Timeout`、`StreamInputOpts.Timeout`
   和 `WatchOpts.Timeout` 采用官方默认值：零值即 60 秒，负值表示不限制（官方 SDK 用 0 表示“不限制”）。
   `RunOpts.Timeout` 与 `ConnectOpts.Timeout` 保持原有规则：零值表示不限制。
+- **新增流的 `RequestTimeout` 没有可以禁用等待的取值。** `PtyCreateOpts.RequestTimeout`、`PtyConnectOpts.RequestTimeout`
+  和 `WatchOpts.RequestTimeout` 为零值或负值时回落到客户端级请求超时（默认 60 秒），与 `RunOpts.RequestTimeout`
+  一致。Java SDK 与此不同：那边 `requestTimeoutMs(0)` 表示禁用等待，负值抛出 `IllegalArgumentException`。
 - **`Keepalive-Ping-Interval` 只在新增的流上发送**：PTY 的创建与连接、输入流和目录监听。现有的 `run`、
   `start`、`connect` 请求暂不发送该请求头。
 - **`WatchDir` 不支持 `include_entry` 和 `allow_network_mounts`。**
 - **快照与模板。** 在 Kruise Agents 上，`DeleteSnapshot` 与 `TemplateApi.Delete` 恒返回 `true`，快照或模板
   不存在时也是如此。Kruise Agents 的模板列表不分页，`TemplateApi.List` 因此一次调用返回全部模板。`List` 与
   `GetInfo` 读取的是 `/templates`，官方 SDK 使用的是 `/v2/templates`。创建快照只接受 `Name`，不支持官方的 `mode`。
+- **模板构建与 `/v2/templates` 本 SDK 暂未封装。** Kruise Agents master 已提供这些路由（模板预留与构建、构建状态、
+  文件上传、分页的 `GET /v2/templates`、模板别名）；不含这些路由的 Kruise Agents 版本返回 404。`TemplateApi` 仍读取 `/templates`。

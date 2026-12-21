@@ -317,7 +317,8 @@ NextToken string // Cursor of the next page, empty when there is none
 }
 ```
 
-- Only the `Name` of the snapshot is accepted; the official `mode` option is not supported.
+- Only the `Name` of the snapshot is accepted; the official `mode` option is not supported. Kruise Agents does not
+  use the name, though: a snapshot is identified by `SnapshotID` only, and `Names` is empty in the responses.
 - On Kruise Agents, deleting a snapshot that does not exist also succeeds, so `DeleteSnapshot` always returns
   `true` there (the E2B cloud answers 404, which gives `false`).
 
@@ -339,7 +340,8 @@ err = api.UpdateNetwork(ctx, sandboxID, e2b.SandboxNetworkUpdate{
 ```
 
 The configuration is replaced as a whole: the fields that are left out are cleared on the server. A nil `Rules` map
-keeps the existing rules, an empty one clears them. A sandbox that cannot be updated answers 409.
+keeps the existing rules, an empty one clears them. Kruise Agents answers 409 while the sandbox is still being
+created, 404 when it does not exist or is not in a state that allows the update, and 400 for an invalid configuration.
 
 ### Template API (TemplateApi)
 
@@ -800,8 +802,8 @@ What Kruise Agents does not support behaves as follows there (against the E2B cl
 | `network.maskRequestHost` (`WithNetwork`)                       | Rejected with 400 as soon as it is set                                                                               |
 | `egressProxy`                                                   | Rejected with 400 as soon as it is set. It cannot be set through this SDK: `api.SandboxNetworkConfig` has no such field |
 | `commands.closeStdin` (`Commands.CloseStdin`)                   | Depends on the sandbox's envd — see below |
-| `sandbox.updateNetwork` (`UpdateNetwork`, `allow_internet_access`) | The field is ignored; `allowOut`, `denyOut` and `rules` are applied |
-| Endpoints without a route on Kruise Agents (template builds, `/v2/templates`, and volume content operations) | 404                                                                                          |
+| `sandbox.updateNetwork` (`UpdateNetwork`, `allow_internet_access`) | Applied only to sandboxes created with the network-policy annotation; ignored on sandboxes managed through the legacy TrafficPolicy backend. `allowOut`, `denyOut` and `rules` are applied in both cases |
+| Endpoints without a route on Kruise Agents (volume content operations) | 404                                                                                          |
 
 - **`Commands.CloseStdin` requires envd support.** On Kruise Agents, availability depends on whether the envd running
   in the target sandbox implements the `CloseStdin` RPC. If it does not, the call fails without signalling EOF.
@@ -814,6 +816,10 @@ What Kruise Agents does not support behaves as follows there (against the E2B cl
   `PtyConnectOpts.Timeout`, `StreamInputOpts.Timeout` and `WatchOpts.Timeout` follow the official default: zero
   applies 60s, a negative value disables the limit (the official SDKs take 0 for "no limit"). `RunOpts.Timeout`
   and `ConnectOpts.Timeout` keep their own rule: zero means no limit.
+- **`RequestTimeout` of the new streams has no value that disables the wait.** `PtyCreateOpts.RequestTimeout`,
+  `PtyConnectOpts.RequestTimeout` and `WatchOpts.RequestTimeout` fall back to the client-level request timeout (60s by
+  default) when zero or negative, like `RunOpts.RequestTimeout`. The Java SDK differs: there `requestTimeoutMs(0)`
+  disables the wait and a negative value throws `IllegalArgumentException`.
 - **`Keepalive-Ping-Interval` is sent on the new streams only**: PTY create/connect, the input streams and the
   directory watch. The existing `run`, `start` and `connect` requests do not send it yet.
 - **`WatchDir` takes neither `include_entry` nor `allow_network_mounts`.**
@@ -821,3 +827,6 @@ What Kruise Agents does not support behaves as follows there (against the E2B cl
   also when the snapshot or template does not exist. `TemplateApi.List` returns every template in one call, as
   Kruise Agents does not paginate templates. `List` and `GetInfo` read through `/templates`, where the official SDK
   uses `/v2/templates`. Snapshot creation takes a `Name` only, not the official `mode`.
+- **Template builds and `/v2/templates` are not wrapped by this SDK.** Kruise Agents master serves these routes
+  (template reserve and build, build status, file upload, the paginated `GET /v2/templates` and template aliases);
+  Kruise Agents versions without them answer 404. `TemplateApi` keeps reading `/templates`.

@@ -149,14 +149,16 @@ public class SandboxApiTest {
     }
 
     @Test(timeout = 30000)
-    public void listSnapshotsReportsAMissingSandbox() throws Exception {
+    public void listSnapshotsPassesA404ThroughAsApiException() throws Exception {
+        // Kruise Agents answers 404 only for an invalid nextToken, never for a
+        // missing sandbox, so the 404 is not turned into SandboxNotFoundException.
         try (ManagementMockServer server = ManagementMockServer.start(
-                request -> Reply.json(404, "{\"message\":\"Sandbox not found\"}"))) {
+                request -> Reply.json(404, "{\"message\":\"Invalid next token\"}"))) {
             try {
-                apiFor(server).listSnapshots("missing");
-                fail("listSnapshots() of a missing sandbox must throw");
-            } catch (SandboxNotFoundException e) {
-                assertEquals("missing", e.getSandboxID());
+                apiFor(server).listSnapshots("sbx-1");
+                fail("listSnapshots() must throw on a 404");
+            } catch (ApiException e) {
+                assertEquals(404, e.getCode());
             }
         }
     }
@@ -177,11 +179,15 @@ public class SandboxApiTest {
             try {
                 SnapshotInfo snapshot = sandbox.createSnapshot("my-snapshot");
                 SnapshotListResult list = sandbox.listSnapshots();
+                SnapshotListResult page = sandbox.listSnapshots("token-1", 5);
 
                 assertEquals("snap-1", snapshot.getSnapshotID());
                 assertEquals(1, list.getSnapshots().size());
+                assertEquals(1, page.getSnapshots().size());
                 assertEquals("/sandboxes/sbx-1/snapshots", server.requests().get(1).rawPath);
                 assertEquals("sandboxID=sbx-1", server.requests().get(2).query);
+                // The page parameters are sent next to the sandbox, which stays the only filter.
+                assertEquals("sandboxID=sbx-1&limit=5&nextToken=token-1", server.requests().get(3).query);
             } finally {
                 sandbox.close();
             }

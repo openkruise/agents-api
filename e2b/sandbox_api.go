@@ -52,7 +52,8 @@ type SnapshotInfo struct {
 	// SnapshotID identifies the snapshot. It can be passed to Create as the
 	// template to create a sandbox from the snapshot.
 	SnapshotID string
-	// Names holds the full names of the snapshot template.
+	// Names holds the full names of the snapshot template. Kruise Agents
+	// currently returns an empty list.
 	Names []string
 }
 
@@ -64,7 +65,9 @@ type SnapshotListResult struct {
 
 // CreateSnapshotOpts contains options for creating a snapshot.
 type CreateSnapshotOpts struct {
-	// Name is an optional name of the snapshot template.
+	// Name is an optional name of the snapshot template. Kruise Agents
+	// accepts it but does not use it: a snapshot is identified by its
+	// SnapshotID only.
 	Name string
 }
 
@@ -449,7 +452,9 @@ type SandboxNetworkUpdate struct {
 	// Rules holds the per-domain transformations of egress requests. A nil map
 	// keeps the existing rules, an empty one clears them.
 	Rules map[string][]SandboxNetworkRule `json:"rules,omitempty"`
-	// AllowInternetAccess is ignored by Kruise Agents.
+	// AllowInternetAccess is applied only to sandboxes created with the
+	// network-policy annotation; Kruise Agents ignores it on sandboxes managed
+	// through the legacy TrafficPolicy backend.
 	AllowInternetAccess *bool `json:"allow_internet_access,omitempty"`
 }
 
@@ -467,7 +472,9 @@ type SandboxNetworkTransform struct {
 
 // UpdateNetwork replaces the network configuration of a sandbox, as
 // sandbox.update_network does in the official E2B Python SDK 2.68.0.
-// Kruise Agents answers 409 when the sandbox cannot be updated.
+// Kruise Agents answers 409 while the sandbox is still being created, 404 when it
+// does not exist or is not in a state that allows the update, and 400 for an
+// invalid configuration.
 //
 // The generated client has no method for this endpoint, so the request is sent
 // directly, like the template reads.

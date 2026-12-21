@@ -48,9 +48,11 @@ type WatchOpts struct {
 	// timeout of 0).
 	Timeout time.Duration
 	// RequestTimeout is the time limit for waiting for the watch to start —
-	// the wait until the runtime confirms with a start event. Zero falls back
-	// to the client-level request timeout (60s by default); a negative value
-	// leaves the wait to the context passed to WatchDir.
+	// the wait until the runtime confirms with a start event. Zero and a
+	// negative value fall back to the client-level request timeout (60s by
+	// default); like PtyCreateOpts.RequestTimeout, there is no value that
+	// disables the wait. To relax it, set RequestTimeout itself to a larger
+	// value.
 	RequestTimeout time.Duration
 	// OnExit is called exactly once when the watch has ended: with the error
 	// that ended it, or with nil after WatchHandle.Stop or a clean end of

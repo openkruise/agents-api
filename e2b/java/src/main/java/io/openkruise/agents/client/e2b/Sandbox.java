@@ -61,8 +61,8 @@ public class Sandbox implements AutoCloseable {
      * The returned snapshot ID can be passed to {@link SandboxApi#create(String)}
      * as the template, to create a sandbox from the snapshot.
      *
-     * @param name optional name of the snapshot template; null or empty lets the
-     *             server choose one
+     * @param name optional name of the snapshot template. Kruise Agents accepts
+     *             it but does not use it: a snapshot is identified by its ID only
      */
     public SnapshotInfo createSnapshot(String name) throws ApiException {
         return new SandboxApi(config).createSnapshot(sandboxID, name);
@@ -71,6 +71,20 @@ public class Sandbox implements AutoCloseable {
     /** Lists the snapshots created from this sandbox. As in the official SDK, the list is always scoped to this sandbox. */
     public SnapshotListResult listSnapshots() throws ApiException {
         return new SandboxApi(config).listSnapshots(sandboxID);
+    }
+
+    /**
+     * Lists the snapshots created from this sandbox, one page at a time. The
+     * management API returns at most 100 snapshots per page: pass the
+     * {@link SnapshotListResult#getNextToken()} of a page as {@code nextToken}
+     * to read the next one.
+     *
+     * @param nextToken cursor to start the list from, or null for the first page
+     * @param limit maximum number of items to return per page (1 to 100 on
+     *              Kruise Agents), or null for the server default of 100
+     */
+    public SnapshotListResult listSnapshots(String nextToken, Integer limit) throws ApiException {
+        return new SandboxApi(config).listSnapshots(sandboxID, nextToken, limit);
     }
 
     /** Closes the HTTP connection and releases thread pools. Does NOT terminate the sandbox. */

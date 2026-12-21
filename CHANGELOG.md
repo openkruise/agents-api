@@ -247,13 +247,20 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   deprecated alias (see Deprecated).
 - Java: snapshot and template management in the e2b package, following the
   official E2B Python SDK 2.68.0:
-  - `SandboxApi.createSnapshot(sandboxID[, name])`,
+  - `SandboxApi.createSnapshot(sandboxID[, name])` (Kruise Agents accepts the
+    name but does not use it: a snapshot is identified by its ID only, and
+    `SnapshotInfo.getNames()` is empty),
     `SandboxApi.listSnapshots(sandboxID[, nextToken, limit])` (paged, returns
     `SnapshotListResult` with `getSnapshots()` and `getNextToken()`) and
     `SandboxApi.deleteSnapshot`;
-    `Sandbox.createSnapshot` and `Sandbox.listSnapshots` (always scoped to
-    that sandbox). A snapshot ID is passed to `SandboxApi.create` in place
-    of a template ID. A missing sandbox answers 404 and is reported as
+    `Sandbox.listSnapshots()` and `Sandbox.listSnapshots(nextToken, limit)`
+    (always scoped to that sandbox; the management API returns at most 100
+    snapshots per page, `nextToken` is the cursor of the next page; the
+    official `name` filter is not supported, as Kruise Agents does not filter
+    snapshots by name. A sandbox without snapshots, or one that does not
+    exist, gives an empty list: Kruise Agents answers 200 there, as for the Go
+    `ListSnapshots`). A snapshot ID is passed to `SandboxApi.create` in place
+    of a template ID. `createSnapshot` reports a missing sandbox (404) as
     `SandboxNotFoundException`.
   - `TemplateApi(ConnectionConfig)`: `list()`, `getInfo(templateID)` and
     `delete(templateID)` for templates; `SandboxApi.deleteSnapshot` deletes
@@ -265,8 +272,8 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   Python SDK 2.68.0. The configuration replaces the whole egress
   configuration: every call carries
   `rules`, so the layer-7 rules that are not repeated are removed. A
-  missing sandbox is reported as `SandboxNotFoundException`; a 409 is
-  thrown as the generated `ApiException`.
+  missing sandbox is reported as `SandboxNotFoundException`; a 409 (sandbox
+  still being created) is thrown as the generated `ApiException`.
 - Java: the new streams send the `Keepalive-Ping-Interval` header of the
   official E2B Python SDK 2.68.0 (50 seconds) and stay alive with periodic
   pings while idle: PTY create/connect, the input streams and the directory
@@ -689,13 +696,18 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
 - Go: `egressProxy` cannot be set through this SDK — neither
   `api.SandboxNetworkConfig` nor `SandboxNetworkUpdate` has such a field (Kruise
   Agents rejects it with 400 anyway).
-- Kruise Agents: `allow_internet_access` is ignored by the network update
-  (`SandboxApi.UpdateNetwork` in Go, `SandboxApi.updateNetwork` in Java);
-  `allowOut`, `denyOut` and `rules` are applied.
+- Kruise Agents: `allow_internet_access` of the network update
+  (`SandboxApi.UpdateNetwork` in Go, `SandboxApi.updateNetwork` in Java) is
+  applied only to sandboxes created with the network-policy annotation: Kruise
+  Agents master writes it into that annotation, which the data plane enforces.
+  On sandboxes managed through the legacy TrafficPolicy backend the field is
+  ignored. `allowOut`, `denyOut` and `rules` are applied in both cases.
 - Kruise Agents: `SandboxApi.DeleteSnapshot` and `TemplateApi.Delete` always
   return `true`, also when the snapshot or template does not exist (Kruise
   Agents answers 204 there; the E2B cloud answers 404, which gives `false`).
-  `TemplateApi.List` is not paginated, and reads through `/templates`, the
-  route Kruise Agents serves (the official E2B API also serves
-  `/v2/templates`). The same holds for the Java `deleteSnapshot`,
-  `TemplateApi.delete` and `TemplateApi.list`.
+  `TemplateApi.List` is not paginated and reads through `/templates`; the
+  official E2B API reads `/v2/templates`, which Kruise Agents master serves as
+  well. The template build routes of Kruise Agents master (template reserve and
+  build, build status, file upload, template aliases) are not wrapped by this
+  SDK. The same holds for the Java `deleteSnapshot`, `TemplateApi.delete` and
+  `TemplateApi.list`.

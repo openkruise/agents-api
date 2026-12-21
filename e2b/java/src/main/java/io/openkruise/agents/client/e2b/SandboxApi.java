@@ -167,8 +167,8 @@ public class SandboxApi {
      * template, to create a sandbox from the snapshot.
      *
      * @param sandboxID ID of the sandbox to snapshot
-     * @param name optional name of the snapshot template; null or empty lets the
-     *             server choose one
+     * @param name optional name of the snapshot template. Kruise Agents accepts
+     *             it but does not use it: a snapshot is identified by its ID only
      * @throws SandboxNotFoundException when the sandbox does not exist
      */
     public SnapshotInfo createSnapshot(String sandboxID, String name) throws ApiException {
@@ -204,18 +204,15 @@ public class SandboxApi {
      * @param sandboxID ID of the sandbox the snapshots were created from
      * @param nextToken cursor to start the list from, or null for the first page
      * @param limit maximum number of items to return per page, or null for the server default
+     * @throws ApiException as the management API reports it. Kruise Agents answers
+     *         200 with an empty list for a sandbox that has no snapshots or does
+     *         not exist, so that case is not reported as
+     *         {@link SandboxNotFoundException}
      */
     public SnapshotListResult listSnapshots(String sandboxID, String nextToken, Integer limit)
         throws ApiException {
-        ApiResponse<List<io.openkruise.agents.client.e2b.api.models.SnapshotInfo>> response;
-        try {
-            response = snapshotsApi().snapshotsGetWithHttpInfo(sandboxID, limit, nextToken);
-        } catch (ApiException e) {
-            if (e.getCode() == 404) {
-                throw new SandboxNotFoundException(sandboxID, e);
-            }
-            throw e;
-        }
+        ApiResponse<List<io.openkruise.agents.client.e2b.api.models.SnapshotInfo>> response =
+            snapshotsApi().snapshotsGetWithHttpInfo(sandboxID, limit, nextToken);
 
         List<SnapshotInfo> snapshots = new ArrayList<>();
         if (response.getData() != null) {

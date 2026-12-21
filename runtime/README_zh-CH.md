@@ -429,7 +429,7 @@ Type FilesystemEventType // FilesystemEventChmod、FilesystemEventCreate、Files
 type WatchOpts struct {
 Recursive      bool          // 是否同时监听子目录
 Timeout        time.Duration // 整个监听的时限；零值 = 默认 60 秒，负值 = 不限制
-RequestTimeout time.Duration // 等待监听启动的时限；零值 = 客户端默认，负值 = 只受 context 约束
+RequestTimeout time.Duration // 等待监听启动的时限；零值或负值 = 客户端默认（60 秒）。没有可以禁用该等待的取值，需要放宽时请设更大的值
 OnExit         func(error)   // 监听结束时恰好调用一次，参数为结束监听的原因，正常结束为 nil
 }
 ```

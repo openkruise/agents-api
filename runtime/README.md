@@ -448,7 +448,7 @@ Type FilesystemEventType // FilesystemEventChmod, FilesystemEventCreate, Filesys
 type WatchOpts struct {
 Recursive      bool          // Also watch the subdirectories
 Timeout        time.Duration // Limit on the whole watch; zero = default 60s, negative = no limit
-RequestTimeout time.Duration // Limit on the wait for the watch to start; zero = client default, negative = only the context
+RequestTimeout time.Duration // Limit on the wait for the watch to start; zero or negative = client default (60s). No value disables the wait: to relax it, set a larger one
 OnExit         func(error)   // Called exactly once when the watch has ended, with the error that ended it or nil
 }
 ```
