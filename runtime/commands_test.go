@@ -432,7 +432,7 @@ func TestStartOverallTimeout(t *testing.T) {
 	}
 
 	start := time.Now()
-	_, err = handle.Wait(nil, nil)
+	_, err = handle.Wait()
 	if err == nil {
 		t.Fatal("Wait() should fail when the end event never arrives")
 	}
@@ -599,7 +599,7 @@ func TestConnectToProcessOverallTimeout(t *testing.T) {
 	}
 
 	start := time.Now()
-	_, err = handle.Wait(nil, nil)
+	_, err = handle.Wait()
 	if err == nil {
 		t.Fatal("Wait() should fail when the end event never arrives")
 	}

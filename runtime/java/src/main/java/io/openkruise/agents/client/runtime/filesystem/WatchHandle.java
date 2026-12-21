@@ -16,18 +16,36 @@ public class WatchHandle {
     private static final Logger LOG = Logger.getLogger(WatchHandle.class.getName());
     private final Closeable streamReader;
     private final Response streamingResponse;
+    /** Cancels the HTTP call of the watch, interrupting an idle stream. */
+    private final Runnable cancelAction;
     private volatile boolean stopped = false;
 
     public WatchHandle(Closeable streamReader, Response streamingResponse) {
+        this(streamReader, streamingResponse, null);
+    }
+
+    public WatchHandle(Closeable streamReader, Response streamingResponse, Runnable cancelAction) {
         this.streamReader = streamReader;
         this.streamingResponse = streamingResponse;
+        this.cancelAction = cancelAction;
     }
 
     /**
-     * Stops watching the directory.
+     * Stops watching the directory. The watch's {@code onExit} callback, if
+     * any, is then called without an error.
      */
     public void stop() {
         if (!stopped) {
+            // Set first, so the read thread sees the watch as stopped by
+            // the caller and does not report the cancellation as an error.
+            stopped = true;
+            if (cancelAction != null) {
+                try {
+                    cancelAction.run();
+                } catch (Exception e) {
+                    LOG.log(Level.WARNING, "Error canceling watch stream", e);
+                }
+            }
             try {
                 streamReader.close();
             } catch (Exception e) {
@@ -39,7 +57,6 @@ public class WatchHandle {
                     } catch (Exception ignored) {
                     }
                 }
-                stopped = true;
             }
         }
     }

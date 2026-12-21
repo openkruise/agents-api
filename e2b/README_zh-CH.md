@@ -19,10 +19,11 @@ require github.com/openkruise/agents-api <tag>
 ```
 e2b/
 ├── api/                              #   OpenAPI 生成的 REST 客户端（sandbox 管理）
-├── sandbox.go                        #   Sandbox 结构体：Create / Connect / Pause / Kill
-├── sandbox_api.go                    #   底层 REST 客户端（SandboxApi）：List / GetInfo / Kill / ...
-├── volume.go                         #   VolumeApi（Create / Connect / List / Destroy）+ Volume 句柄
-├── errors.go                         #   类型化错误：AuthenticationError / RateLimitError / VolumeError / ...
+├── sandbox.go                        #   Sandbox 结构体：Create / Connect / Pause / Kill / CreateSnapshot / ListSnapshots
+├── sandbox_api.go                   #   底层 REST 客户端（SandboxApi）：List / GetInfo / Kill / 快照 / ...
+├── template.go                      #   TemplateApi：List / GetInfo / Delete（模板与快照）
+├── volume.go                        #   VolumeApi（Create / Connect / List / Destroy）+ Volume 句柄
+├── errors.go                        #   类型化错误：AuthenticationError / RateLimitError / VolumeError / ...
 └── config.go                         #   ConnectionConfig：Protocol / Scheme / Domain / API URL
 ```
 
@@ -140,7 +141,6 @@ func main() {
 		e2b.WithMetadata(map[string]string{"k": "v"}),
 		e2b.WithEnvVars(map[string]string{"FOO": "1"}),
 		e2b.WithAutoPause(true),
-		e2b.WithSecure(true),
 	)
 }
 ```
@@ -157,15 +157,19 @@ e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
 
 ### SandboxOption 列表
 
-| 选项                           | 说明                            |
-|------------------------------|-------------------------------|
-| `WithConfig(opts...)`        | 内嵌一组 `ConnectionConfigOption` |
-| `WithTimeout(seconds int32)` | sandbox 存活超时，默认 300 秒         |
-| `WithMetadata(map)`          | sandbox 元数据                   |
-| `WithEnvVars(map)`           | 注入 sandbox 的环境变量              |
-| `WithAutoPause(bool)`        | 是否启用自动暂停                      |
-| `WithSecure(bool)`           | 启用安全模式                        |
+| 选项                                    | 说明                                            |
+|---------------------------------------|-----------------------------------------------|
+| `WithConfig(opts...)`                  | 内嵌一组 `ConnectionConfigOption`                 |
+| `WithTimeout(seconds int32)`           | sandbox 存活超时，默认 300 秒                       |
+| `WithMetadata(map)`                    | sandbox 元数据                                   |
+| `WithEnvVars(map)`                     | 注入 sandbox 的环境变量                            |
+| `WithAutoPause(bool)`                  | 是否启用自动暂停                                    |
+| `WithAutoResume(*api.SandboxAutoResumeConfig)` | 自动恢复配置                                |
+| `WithAllowInternetAccess(bool)`        | sandbox 是否可以访问互联网                             |
+| `WithNetwork(*api.SandboxNetworkConfig)` | 网络配置（`allowPublicTraffic`、`allowOut`、`denyOut`、`maskRequestHost`） |
+| `WithMcp(map)`                        | MCP 配置。在 Kruise Agents 上不生效                       |
 | `WithVolumeMounts([]api.SandboxVolumeMount)` | 将 volume 挂载到 sandbox，见 [Volume（VolumeApi / Volume）](#volumevolumeapi--volume) |
+| `WithSecure(bool)`                     | **已废弃，无任何作用**：Kruise Agents 与 E2B API 都不使用该字段。保留它只为让已有调用方仍能编译 |
 
 ### Sandbox 实例方法
 
@@ -173,16 +177,22 @@ e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
 |----------------------------------------|--------------------------|
 | `SandboxID() string`                   | 返回 sandbox ID            |
 | `TemplateID() string`                  | 返回模板 ID                  |
+| `EnvdVersion() string`                 | 返回管理 API 上报的 envd 版本      |
 | `GetInfo(ctx) (*SandboxInfo, error)`   | 获取 sandbox 详情            |
 | `SetTimeout(ctx, timeout int32) error` | 修改超时时间                   |
 | `Pause(ctx) (string, error)`           | 暂停                       |
 | `Kill(ctx) (bool, error)`              | 销毁                       |
+| `CreateSnapshot(ctx, opts...) (*SnapshotInfo, error)` | 为当前 sandbox 创建快照（见“快照”） |
+| `ListSnapshots(ctx, opts...)(*SnapshotListResult, error)` | 列出由当前 sandbox 创建的快照     |
+| `UpdateNetwork(ctx, network SandboxNetworkUpdate) error` | 替换当前 sandbox 的出网配置（见“更新网络配置”） |
 | `Close(ctx) error`                     | `Kill` 的别名，方便 `defer` 使用 |
 
-`Sandbox` 暴露两个子模块：
+`Sandbox` 内嵌 `*runtime.Client`，暴露四个子模块：
 
-- `sb.Commands` — 命令执行（`*Commands`）
-- `sb.Files` — 文件系统（`*Filesystem`）
+- `sb.Commands` — 命令执行（`*runtime.Commands`）
+- `sb.Pty` — PTY 会话（`*runtime.Pty`）
+- `sb.Files` — 文件系统（`*runtime.Filesystem`）
+- `sb.CodeInterpreter` — 代码解释器（`*runtime.CodeInterpreter`）
 
 ---
 
@@ -204,8 +214,12 @@ e2b.WithDomain("example.com"),
 | `Kill(ctx, sandboxID) (bool, error)`                                         | 销毁 sandbox；`Debug` 模式下直接返回 `true`   |
 | `SetTimeout(ctx, sandboxID, timeout int32) error`                            | 修改超时时间                              |
 | `CreateSandbox(ctx, opts CreateSandboxOpts) (*SandboxCreateResponse, error)` | 底层创建接口                              |
-| `ConnectSandbox(ctx, sandboxID, timeout int32) (*client.Sandbox, error)`     | 底层连接接口                              |
+| `ConnectSandbox(ctx, sandboxID, timeout int32) (*api.Sandbox, error)`      | 底层连接接口                              |
 | `Pause(ctx, sandboxID) (string, error)`                                      | 暂停 sandbox                          |
+| `CreateSnapshot(ctx, sandboxID, opts ...CreateSnapshotOpts) (*SnapshotInfo, error)` | 为 sandbox 创建快照                 |
+| `ListSnapshots(ctx, opts ...ListSnapshotsOpts) (*SnapshotListResult, error)` | 列出快照，支持分页                       |
+| `DeleteSnapshot(ctx, snapshotID) (bool, error)`                                | 删除快照；快照不存在返回 `false, nil`            |
+| `UpdateNetwork(ctx, sandboxID, network SandboxNetworkUpdate) error`          | 替换出网配置；404 返回 `not found` 错误 |
 
 ### ListSandboxOpts
 
@@ -264,6 +278,88 @@ for {
 
 fmt.Printf("总计: %d 个 sandbox\n", len(allSandboxes))
 ```
+
+### 快照（Snapshots）
+
+快照从运行中的 sandbox 创建。快照 ID 可以代替模板 ID 传给 `e2b.Create`，用它启动一个新的 sandbox —— 与官方的
+`sandbox.createSnapshot` / `SandboxApi.createSnapshot` 对应。
+
+```go
+snap, err := sb.CreateSnapshot(ctx, e2b.CreateSnapshotOpts{Name: "my-snapshot"})
+
+// 列出某个 sandbox 的快照。在 Sandbox 上，列表总是限定于该 sandbox；
+// 在 SandboxApi 上可以按条件过滤并分页。
+page, err := sb.ListSnapshots(ctx)
+page, err = api.ListSnapshots(ctx, e2b.ListSnapshotsOpts{SandboxID: sandboxID, Limit: 10, NextToken: page.NextToken})
+
+// 用快照启动一个新的 sandbox
+restored, err := e2b.Create(ctx, snap.SnapshotID, e2b.WithConfig(configOpts...))
+
+// 删除快照。与官方 SDK（SandboxApi.deleteSnapshot）一样，删除是 SandboxApi 上的操作。
+deleted, err := api.DeleteSnapshot(ctx, snap.SnapshotID)
+```
+
+```go
+type SnapshotInfo struct {
+SnapshotID string // 传给 Create 即可用该快照启动 sandbox
+Names      []string
+}
+
+type SnapshotListResult struct {
+Snapshots []SnapshotInfo
+NextToken string // 下一页的游标，为空表示没有下一页
+}
+```
+
+- 创建快照只接受 `Name`，不支持官方的 `mode` 选项。但 Kruise Agents 并不使用该名称：快照只以 `SnapshotID`
+  标识，返回结果里的 `Names` 为空。
+- 在 Kruise Agents 上，删除不存在的快照同样返回成功，所以 `DeleteSnapshot` 在 Kruise Agents 上恒返回 `true`
+  （E2B 官方云对此返回 404，对应 `false`）。
+
+### 更新网络配置
+
+`UpdateNetwork` 用于替换运行中 sandbox 的出网配置，与官方的 `sandbox.update_network` / `SandboxApi.update_network`
+对应。`Sandbox` 和 `SandboxApi` 上都可以调用。
+
+```go
+err := sb.UpdateNetwork(ctx, e2b.SandboxNetworkUpdate{
+    AllowOut: []string{"10.0.0.0/8"},
+    DenyOut:  []string{"10.1.0.0/16"},
+})
+err = api.UpdateNetwork(ctx, sandboxID, e2b.SandboxNetworkUpdate{
+    Rules: map[string][]e2b.SandboxNetworkRule{
+        "example.com": {{Transform: &e2b.SandboxNetworkTransform{Headers: map[string]string{"X-Token": "secret"}}}},
+    },
+})
+```
+
+出网配置被整份替换：没有给出的字段在服务端被清空。`Rules` 为 nil 时保留已有的规则，为空 map 时清空规则。
+Kruise Agents 在 sandbox 仍在创建中时返回 409，在 sandbox 不存在或处于不允许更新的状态时返回 404，
+配置无效时返回 400。
+
+### 模板 API（TemplateApi）
+
+`TemplateApi` 用于列出、读取和删除模板。快照的删除走的是同一个操作，`SandboxApi.DeleteSnapshot` 用的就是它。
+
+```go
+templates := e2b.NewTemplateApi(e2b.NewConnectionConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")))
+
+list, err := templates.List(ctx)                        // 一次调用返回团队的全部模板
+info, err := templates.GetInfo(ctx, "code-interpreter") // 单个模板及其构建信息
+deleted, err := templates.Delete(ctx, "my-template")    // 模板不存在时返回 false, nil
+```
+
+| 方法                                              | 说明                               |
+|-----------------------------------------------------|-----------------------------------|
+| `List(ctx) ([]TemplateInfo, error)`                 | 列出团队的模板。不分页                       |
+| `GetInfo(ctx, templateID) (*TemplateDetail, error)` | 获取模板及其构建信息；404 返回 `not found`        |
+| `Delete(ctx, templateID) (bool, error)`              | 删除模板或快照；不存在时返回 `false, nil`          |
+
+`TemplateInfo` 包含模板的资源、构建状态和使用计数（`TemplateID`、`Names`、`Public`、`BuildStatus`、`CpuCount`、
+`MemoryMB`、`DiskSizeMB`、`EnvdVersion`、`BuildCount`、`SpawnCount`、`CreatedAt`、`UpdatedAt`、`LastSpawnedAt`）；
+`TemplateDetail` 包含 `TemplateID`、`Names`、`Public`、`SpawnCount`、三个时间戳和 `Builds []TemplateBuild`。
+
+在 Kruise Agents 上，删除不存在的模板同样返回成功，所以 `Delete` 在 Kruise Agents 上恒返回 `true`。
 
 ---
 
@@ -401,10 +497,13 @@ if volErr, ok := e2b.AsVolumeError(err); ok {
 | 方法                                                          | 说明                                           |
 |-------------------------------------------------------------|----------------------------------------------|
 | `Run(ctx, cmd, opts...) (*CommandResult, error)`            | **前台执行**：启动命令并等待完成，返回 stdout/stderr/exitCode |
-| `Start(ctx, cmd, opts...) (*CommandHandle, error)`          | **后台启动**：返回 handle，调用方决定何时 `Wait`            |
+| `Start(ctx, cmd, opts...) (*CommandHandle, error)`          | **后台启动**：返回 handle；输出回调无需调用 `Wait` 即会执行       |
 | `List(ctx) ([]ProcessInfo, error)`                          | 列出所有运行中的进程                                   |
 | `Kill(ctx, pid uint32) (bool, error)`                       | 向指定 PID 发送 SIGKILL；进程已不存在返回 `false, nil`     |
-| `SendStdin(ctx, pid uint32, data string) error`             | 向指定进程的 stdin 写入数据                            |
+| `SendSignal(ctx, pid uint32, signal process.Signal) (bool, error)` | 向指定 PID 发送信号（`process.Signal_SIGNAL_SIGTERM` 等）；进程已不存在返回 `false, nil` |
+| `SendStdin(ctx, pid uint32, data string) error`             | 向指定进程的 stdin 写入数据（每次调用一个请求）                  |
+| `CloseStdin(ctx, pid uint32) error`                         | 关闭进程的 stdin，即发送 EOF。需要 envd 支持（见下文“与 E2B 官方的差异”） |
+| `StreamInput(ctx, pid uint32, opts ...StreamInputOpts) *CommandInputHandle` | 打开一条发往进程 stdin 的有序输入流并开始发送 |
 | `ConnectToProcess(ctx, pid uint32, opts ...ConnectOpts) (*CommandHandle, error)` | 重新连接到一个已运行的进程，订阅其后续输出（支持 per-call 选项）  |
 
 ### `RunOpts` 字段
@@ -415,11 +514,12 @@ Envs       map[string]string // 进程环境变量
 Cwd        string            // 工作目录
 User       string            // 以该用户执行（镜像内须已存在，不含 ':'）；仅作用于 Run/Start；留空 = 默认（root）
 Shell      string            // Shell 程序（默认 /bin/bash，经 `-l -c <cmd>` 执行；镜像内无 bash 时可设 /bin/sh 等）
-Stdin      bool // 是否允许通过 SendStdin 写入
+Stdin      bool // 是否允许写入 stdin（SendStdin、StreamInput、CloseStdin）
+Tag        string // 命令的标签；List 会回报它（ProcessInfo.Tag）。留空则不带标签
 RequestTimeout time.Duration // 等待命令启动的时间上限；命令启动后即解除，不限制后续运行与输出。零值 = 客户端默认（60 秒）；Go 无禁用值——要放宽等待请设大该值（Java：requestTimeoutMs(0) = 禁用）
 Timeout    time.Duration // 整条命令流的时间上限（发起 start 到结束事件）。零值 = 不限制（E2B 官方 SDK 默认 60 秒，需要请显式设置）。超时只断流报错，进程仍在沙箱中运行
-OnStdout   func (string) // 流式 stdout 回调（前台执行）
-OnStderr   func (string) // 流式 stderr 回调（前台执行）
+OnStdout   func (string) // stdout 回调，每到达一块就调用一次（Run 与 Start 均如此，无需先调用 Wait）
+OnStderr   func (string) // stderr 回调，每到达一块就调用一次（Run 与 Start 均如此，无需先调用 Wait）
 }
 ```
 
@@ -433,6 +533,8 @@ OnStderr   func (string) // 流式 stderr 回调（前台执行）
 type ConnectOpts struct {
 RequestTimeout time.Duration // 等待 connect start event 的时间上限；事件到达即解除。零值 = 客户端默认（60 秒）；Go 无禁用值（Java：requestTimeoutMs(0) = 禁用）
 Timeout        time.Duration // 整条 connect 流的时间上限（发起 connect 到结束事件）。零值 = 不限制。超时只断流报错，进程仍在沙箱中运行
+OnStdout       func (string) // stdout 回调，每到达一块就调用一次（connect 之前产生的输出不会重放）
+OnStderr       func (string) // stderr 回调，每到达一块就调用一次
 }
 
 // 以可选尾参传入：sb.Commands.ConnectToProcess(ctx, pid, runtime.ConnectOpts{Timeout: 30 * time.Second})
@@ -445,9 +547,14 @@ Timeout        time.Duration // 整条 connect 流的时间上限（发起 conne
 | 方法                                                 | 说明                                    |
 |----------------------------------------------------|---------------------------------------|
 | `Pid() uint32`                                     | 返回进程 PID                              |
-| `Wait(onStdout, onStderr) (*CommandResult, error)` | 阻塞等待结束；非 0 退出码会附带 `*CommandExitError` |
+| `Wait() (*CommandResult, error)`                   | 阻塞直到输出流结束；非 0 退出码会附带 `*CommandExitError`。可多次调用 |
+| `IsCompleted() bool`                                | 是否已收到结束事件；不会阻塞                     |
 | `Disconnect()`                                     | 断开订阅但**不杀进程**                         |
-| `Kill() bool`                                      | 杀掉进程                                  |
+| `Kill() bool`                                      | 杀掉进程（SIGKILL）                            |
+
+句柄在创建时即启动后台 goroutine 读取输出流，与官方 E2B SDK 一致：`RunOpts` / `ConnectOpts` 的回调在输出到达时被调用，
+`Wait` 只负责等待结束并返回累积的结果。若输出流在结束事件之前被切断，`Wait` 失败且不返回结果：调用
+`Disconnect` 之后、`Timeout` 超时或输出流出错。这些情况下 `IsCompleted` 均保持 `false`。
 
 ### `CommandResult` / `CommandExitError`
 
@@ -491,13 +598,13 @@ h.Disconnect()
 // 再按 pid 订阅运行中的命令并等待结束。
 sb2, _ := e2b.Connect(ctx, sandboxID) // sandboxID 与 pid 需自行持久化到进程外
 h2, _ := sb2.Commands.ConnectToProcess(ctx, pid)
-res, _ := h2.Wait(nil, nil)
+res, _ := h2.Wait()
 ```
 
 生命周期要点：
 
 - `Disconnect`、超时或连接中断只切断输出流 —— 进程继续在沙箱内运行；终止进程始终是显式操作（`CommandHandle.Kill` / `Commands.Kill`）。
-- `Wait` 返回时即释放输出流 —— 正常结束与出错都会关闭流并取消其子 context；只有想在命令结束前停止读取时才需要 `Disconnect`。
+- `Wait` 在输出流结束时返回，且只负责等待：输出回调由句柄的后台读取 goroutine 调用，不需要调用 `Wait`。输出流被 `Disconnect`、超时或流错误切断时，阻塞中的 `Wait` 会失败；只有在命令结束前停止读取时才需要 `Disconnect`。
 - 非零退出码使 `Wait` 在返回结果的同时返回 `*CommandExitError`。
 - 流式 stdout/stderr 只投递给启动命令的那条连接，重连拿不到历史输出。需要历史输出请把命令输出重定向到文件，重连后用 `sb.Files.Read` 读回。
 - 要在新客户端进程重连，sandboxID 与 pid 必须持久化到进程外（文件/DB）；没有它们就无法再次附着该命令。
@@ -527,6 +634,68 @@ fmt.Println("pid =", h.Pid())
 h.Kill()
 ```
 
+### 输入流、信号与关闭 stdin
+
+`SendStdin` 每次调用发送一段输入。对交互式命令，用 `StreamInput` 打开一条有序输入流，再通过返回的
+`*CommandInputHandle` 写入，与官方的 `sandbox.commands.streamInput(pid)` 一致：
+
+```go
+h, _ := sb.Commands.Start(ctx, "cat", runtime.RunOpts{Stdin: true})
+
+in := sb.Commands.StreamInput(ctx, h.Pid()) // 可选：StreamInputOpts{Timeout: ...}
+in.Send([]byte("hello ")) // 只把输入入队，按调用顺序发送
+in.Send([]byte("world\n"))
+err := in.Close()         // 结束输入流，并等待运行时确认
+
+// 向运行中的进程发送信号（进程不存在时与 Kill 相同：返回 false, nil）
+sent, _ := sb.Commands.SendSignal(ctx, h.Pid(), process.Signal_SIGNAL_SIGTERM)
+
+// 向以 Stdin: true 启动的进程发送 EOF。需要 envd 支持（见下文“与 E2B 官方的差异”）。
+// 官方把这个调用放在命令句柄上；本 SDK 把它与同样按 PID 定位进程的 SendStdin 放在一起。
+err = sb.Commands.CloseStdin(ctx, h.Pid())
+```
+
+- 输入流失败后，`Send` 返回该失败；句柄已关闭或其输入流已结束时，`Send` 返回错误。输入会被拷贝，
+  `Send` 返回后可以立即复用该切片。
+- `Close` 可以多次调用，返回相同的结果。**结束输入流不会向进程发送 EOF**：`cat` 会一直运行，直到
+  `CloseStdin` 关闭它的 stdin 或它被 kill。传给 `StreamInput` 的 context 同样约束输入流：取消它会使输入流失败。
+- `StreamInputOpts.Timeout` 约束整条输入流。零值采用官方默认的 60 秒，负值表示不限制。输入流空闲时，
+  客户端会发送保活消息。
+- `RunOpts.Tag` 为命令设置标签，`Commands.List` 以 `ProcessInfo.Tag` 回报它。
+- 进程要读取输入，必须以 `RunOpts.Stdin = true` 启动。
+
+---
+
+## PTY（伪终端）
+
+`sb.Pty` 在伪终端中运行一个交互式 shell，与官方的 `sandbox.pty.create` / `sandbox.pty.connect` 对应：
+
+```go
+h, _ := sb.Pty.Create(ctx, runtime.PtyCreateOpts{
+Cols:   80,
+Rows:   24,
+OnData: func(data []byte) { fmt.Print(string(data)) }, // PTY 的输出，到达即回调
+})
+
+sb.Pty.SendInput(ctx, h.Pid(), []byte("echo hello\n"))
+sb.Pty.Resize(ctx, h.Pid(), 120, 40)
+h.Kill()
+```
+
+| 方法                                                                 | 说明                                                     |
+|------------------------------------------------------------------------|----------------------------------------------------------|
+| `Create(ctx, opts PtyCreateOpts) (*CommandHandle, error)`               | 在新的 PTY 中启动交互式登录 shell（`/bin/bash -i -l`）                |
+| `Connect(ctx, pid uint32, opts ...PtyConnectOpts) (*CommandHandle, error)` | 按 PID 连接到运行中的 PTY（PID 见 `Commands.List`）                |
+| `SendInput(ctx, pid uint32, data []byte) error`                         | 向 PTY 发送输入（每次调用一个请求）                                      |
+| `StreamInput(ctx, pid uint32, opts ...StreamInputOpts) *CommandInputHandle` | 打开一条发往 PTY 的有序输入流（句柄类型与 stdin 相同）                      |
+| `Resize(ctx, pid uint32, cols, rows uint16) error`                      | 调整终端大小                                                   |
+| `Kill(ctx, pid uint32) (bool, error)`                                   | 用 SIGKILL 结束 PTY；进程已不存在返回 `false, nil`                      |
+
+PTY 的输出是单一路径的字节流，投递给 `PtyCreateOpts.OnData` / `PtyConnectOpts.OnData`：它既不进 stdout 回调，
+也不进 `Wait` 的结果。返回的 `CommandHandle` 是这个 shell 进程的句柄（`Pid`、`Wait`、`IsCompleted`、
+`Disconnect`、`Kill`）。选项说明与完整示例见
+[Runtime SDK 的 PTY 章节](https://github.com/openkruise/agents-api/blob/master/runtime/README_zh-CH.md#pty伪终端)。
+
 ---
 
 ## 文件系统（Filesystem）
@@ -548,6 +717,31 @@ h.Kill()
 | `ReadStream(ctx, path, user...) (io.ReadCloser, error)`             | 流式读取文件；调用方需关闭            |
 | `Write(ctx, path, data []byte, user...) (*WriteInfo, error)`        | 写入文件内容（二进制）；自动创建父目录            |
 | `WriteText(ctx, path, content string, user...) (*WriteInfo, error)` | 写入文件内容（文本）                     |
+| `WatchDir(ctx, path, onEvent, opts ...WatchOpts) (*WatchHandle, error)` | 监听目录变更，每发生一次变更调用一次 `onEvent` |
+
+与官方 E2B Python SDK 2.68.0 一致：服务端没有返回文件或目录的信息时，`Rename` 和 `GetInfo` 返回空的 `EntryInfo`，
+不报错，此时 `EntryInfo.Type` 为空字符串。
+
+`WatchDir` 在后台 goroutine 中把目录的变更报告给回调，直到监听结束：
+
+```go
+exited := make(chan error, 1)
+watch, err := sb.Files.WatchDir(ctx, "/tmp/work", func(e runtime.FilesystemEvent) {
+fmt.Printf("%s %s\n", e.Type, e.Name) // 例如 "create sub/b.txt"
+}, runtime.WatchOpts{
+Recursive: true,
+Timeout:   30 * time.Second, // 零值 = 默认 60 秒，负值 = 不限制
+OnExit:    func(err error) { exited <- err },
+})
+if err != nil { /* 监听未能启动 */ }
+// ...
+watch.Stop() // OnExit 被调用一次，err 为 nil
+err = <-exited // 结束监听的原因：超时、流错误；Stop 之后为 nil
+```
+
+选项（`WatchOpts`）、事件类型以及监听如何结束，见
+[Runtime SDK 的“目录监听”章节](https://github.com/openkruise/agents-api/blob/master/runtime/README_zh-CH.md#目录监听)。
+`WatchDir` 不支持 `include_entry` 和 `allow_network_mounts`。
 
 ### 示例
 
@@ -573,3 +767,41 @@ rc, _ := sb.Files.ReadStream(ctx, "/tmp/large.log")
 defer rc.Close()
 io.Copy(os.Stdout, rc)
 ```
+
+---
+
+## 与 E2B 官方的差异
+
+本 SDK 的 API 以官方 E2B SDK 为准，本版本对照的是官方 E2B Python SDK 2.68.0。Kruise Agents 不支持的部分，在 Kruise Agents
+上的表现如下（连接 E2B 官方云时，遵循官方行为）：
+
+| 官方 SDK                                                    | 在 Kruise Agents 上的表现                                                                                      |
+|-------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------|
+| `secure`（`WithSecure`，已废弃）                                 | 被忽略：Kruise Agents 与 E2B API 都不使用该字段                                                                     |
+| `mcp`（`WithMcp`）                                            | 不生效                                                                                                          |
+| `network.allowPublicTraffic`（`WithNetwork`）                 | 不生效                                                                                                          |
+| `network.maskRequestHost`（`WithNetwork`）                    | 一旦设置，请求即返回 400                                                                                             |
+| `egressProxy`                                                | 一旦设置，请求即返回 400。本 SDK 无法设置它：`api.SandboxNetworkConfig` 没有对应的字段                                          |
+| `commands.closeStdin`（`Commands.CloseStdin`）                | 取决于沙箱中运行的 envd，见下文 |
+| `sandbox.updateNetwork`（`UpdateNetwork` 的 `allow_internet_access`）     | 仅对以网络策略注解创建的 sandbox 生效，走旧 TrafficPolicy 后端的 sandbox 会忽略该字段；`allowOut`、`denyOut` 和 `rules` 在两种情况下都正常生效 |
+| Kruise Agents 上没有路由的端点（卷内容操作）          | 404                                                                                                            |
+
+- **`Commands.CloseStdin` 需要 envd 支持。** 在 Kruise Agents 上，能否调用取决于目标沙箱中运行的 envd 是否实现
+  `CloseStdin` RPC。若未实现，调用会失败，不会向进程发送 EOF。无论是否支持该 RPC，使用
+  `CommandInputHandle.Close` 结束输入流都不会发送 EOF。官方 E2B Python SDK 2.68.0 还会在管理面上报的 envd 版本
+  低于 0.5.2 时直接报错。本 SDK 不做这项检查：Kruise Agents 上报的版本是固定值（sandbox 为 `0.2.10`，模板为
+  `0.1.1`），不随沙箱里实际运行的 envd 变化，按它检查会把所有 sandbox 都拒绝。
+- **新增流的时限默认 60 秒。** `PtyCreateOpts.Timeout`、`PtyConnectOpts.Timeout`、`StreamInputOpts.Timeout`
+  和 `WatchOpts.Timeout` 采用官方默认值：零值即 60 秒，负值表示不限制（官方 SDK 用 0 表示“不限制”）。
+  `RunOpts.Timeout` 与 `ConnectOpts.Timeout` 保持原有规则：零值表示不限制。
+- **新增流的 `RequestTimeout` 没有可以禁用等待的取值。** `PtyCreateOpts.RequestTimeout`、`PtyConnectOpts.RequestTimeout`
+  和 `WatchOpts.RequestTimeout` 为零值或负值时回落到客户端级请求超时（默认 60 秒），与 `RunOpts.RequestTimeout`
+  一致。Java SDK 与此不同：那边 `requestTimeoutMs(0)` 表示禁用等待，负值抛出 `IllegalArgumentException`。
+- **`Keepalive-Ping-Interval` 只在新增的流上发送**：PTY 的创建与连接、输入流和目录监听。现有的 `run`、
+  `start`、`connect` 请求暂不发送该请求头。
+- **`WatchDir` 不支持 `include_entry` 和 `allow_network_mounts`。**
+- **快照与模板。** 在 Kruise Agents 上，`DeleteSnapshot` 与 `TemplateApi.Delete` 恒返回 `true`，快照或模板
+  不存在时也是如此。Kruise Agents 的模板列表不分页，`TemplateApi.List` 因此一次调用返回全部模板。`List` 与
+  `GetInfo` 读取的是 `/templates`，官方 SDK 使用的是 `/v2/templates`。创建快照只接受 `Name`，不支持官方的 `mode`。
+- **模板构建与 `/v2/templates` 本 SDK 暂未封装。** Kruise Agents master 已提供这些路由（模板预留与构建、构建状态、
+  文件上传、分页的 `GET /v2/templates`、模板别名）；不含这些路由的 Kruise Agents 版本返回 404。`TemplateApi` 仍读取 `/templates`。

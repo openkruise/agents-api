@@ -37,7 +37,7 @@ export E2B_DOMAIN="your.domain.com"
 
 ## 一、Sandbox 生命周期管理（SandboxApi）
 
-`SandboxApi` 提供 Sandbox 的完整生命周期管理：创建、连接、查询、暂停、恢复和终止。
+`SandboxApi` 提供 Sandbox 的完整生命周期管理：创建、连接、查询、暂停、恢复和终止，另含快照与网络配置更新。`TemplateApi` 负责模板的列表、查询和删除。
 
 ### 初始化
 
@@ -63,6 +63,12 @@ ConnectionConfig config=new ConnectionConfig.Builder().build();
 | `kill(String sandboxID)`                                                           | 终止 sandbox；`true` 成功，`false` 未找到      |
 | `pause(String sandboxID)`                                                          | 暂停 sandbox，409 视为已暂停                  |
 | `setTimeout(String sandboxID, int timeout)`                                        | 修改超时时间（秒）                             |
+| `createSnapshot(String sandboxID)`                                                  | 为 sandbox 创建快照；404 → `SandboxNotFoundException` |
+| `createSnapshot(String sandboxID, String name)`                                     | 创建带名称的快照                               |
+| `listSnapshots(String sandboxID)`                                                    | 列出 sandbox 的快照                          |
+| `listSnapshots(String sandboxID, String nextToken, Integer limit)`                   | 分页列出快照；`nextToken` 为下一页游标                   |
+| `deleteSnapshot(String snapshotID)`                                                   | 删除快照；未找到返回 `false`                       |
+| `updateNetwork(String sandboxID, SandboxNetworkUpdateConfig network)`                 | 替换出网配置；404 → `SandboxNotFoundException`    |
 
 ### 生命周期示例
 
@@ -88,6 +94,20 @@ Sandbox sandbox=api.create("code-interpreter");
     api.pause(id);
     api.setTimeout(id,600);
 
+    // ---- 快照：快照 ID 可代替模板 ID 传给 create() ----
+    SnapshotInfo snapshot=api.createSnapshot(id,"my-snapshot");
+    SnapshotListResult page=api.listSnapshots(id);
+    Sandbox restored=api.create(snapshot.getSnapshotID());
+    api.deleteSnapshot(snapshot.getSnapshotID());
+
+    // ---- 更新网络配置 ----
+    api.updateNetwork(id,new SandboxNetworkUpdateConfig().allowOut(Arrays.asList("10.0.0.0/8")));
+
+    // ---- 模板 ----
+    TemplateApi templates=new TemplateApi(config);
+    List<TemplateInfo> templateList=templates.list();
+    TemplateDetail detail=templates.getInfo("code-interpreter");
+
     // ---- 终止 ----
     api.kill(id);
 ```
@@ -101,11 +121,73 @@ Sandbox sandbox=api.create("code-interpreter");
 | `sandboxID`          | Sandbox ID                  |
 | `commands`           | 命令执行模块（`Commands`）          |
 | `files`              | 文件系统模块（`Filesystem`）        |
-| `codeInterpreter`    | 代码解释器模块（`CodeInterpreter`   |
+| `codeInterpreter`    | 代码解释器模块（`CodeInterpreter`）        |
+| `pty`                | 伪终端模块（`Pty`）                     |
 | `getSandboxURL()`    | Sandbox envd URL            |
 | `getConfig()`        | 连接配置                        |
 | `getRuntimeClient()` | 底层 `RuntimeClient`          |
+| `createSnapshot(String name)` / `createSnapshot()` | 为当前 sandbox 创建快照（`SnapshotInfo`） |
+| `listSnapshots()`    | 列出当前 sandbox 的快照（`SnapshotListResult`）  |
+| `listSnapshots(String nextToken, Integer limit)` | 分页列出当前 sandbox 的快照；`nextToken` 为下一页游标，`limit` 为每页条数（最多 100）  |
 | `close()`            | 关闭连接（支持 try-with-resources） |
+
+### 快照（Snapshots）
+
+快照从运行中的 sandbox 创建，其 ID 可代替模板 ID 传给 `SandboxApi.create`，基于快照启动新的 sandbox——对应官方的 `sandbox.createSnapshot` / `SandboxApi.createSnapshot`。
+
+```java
+SnapshotInfo snapshot=api.createSnapshot(sandboxID,"my-snapshot");
+    String snapshotID=snapshot.getSnapshotID();
+
+    // 列出 sandbox 的快照。nextToken 为下一页游标，没有下一页时为空串。
+    SnapshotListResult page=api.listSnapshots(sandboxID);
+    SnapshotListResult next=api.listSnapshots(sandboxID,page.getNextToken(),10);
+
+    // 基于快照启动新的 sandbox
+    Sandbox restored=api.create(snapshotID);
+
+    // 删除快照。与官方 SDK 一样（SandboxApi.deleteSnapshot），删除是 SandboxApi 层的操作。
+    boolean deleted=api.deleteSnapshot(snapshotID);
+```
+
+`SnapshotInfo` 提供 `getSnapshotID()` 和 `getNames()`；`SnapshotListResult` 提供 `getSnapshots()`（`List<SnapshotInfo>`）和 `getNextToken()`。在 `Sandbox` 上，`sandbox.createSnapshot(name)`、`sandbox.listSnapshots()` 与 `sandbox.listSnapshots(nextToken, limit)` 始终限定于该 sandbox。管理面每页最多返回 100 条快照，把 `getNextToken()` 作为 `nextToken` 传入即可读取下一页。创建快照只接受名称，不支持官方的 `mode` 选项；但 Kruise Agents 并不使用该名称：快照只以 ID 标识，`getNames()` 返回空列表。
+
+- 创建快照只接受名称，不支持官方的 `mode` 选项。
+- 不支持官方 `list_snapshots` 的 `name` 过滤：Kruise Agents 不按名称过滤快照。
+- 在 Kruise Agents 上，删除不存在的快照同样返回成功，因此 `deleteSnapshot` 在那里恒返回 `true`（E2B 云返回 404，得到 `false`）。
+
+### 模板 API（TemplateApi）
+
+`TemplateApi` 负责模板的列表、查询和删除。快照的删除走同一个操作，`SandboxApi.deleteSnapshot` 即基于它实现。
+
+```java
+TemplateApi templates=new TemplateApi(config); // 与 SandboxApi 使用同一个 ConnectionConfig
+
+    List<TemplateInfo> list=templates.list();                   // 一次返回团队的全部模板
+    TemplateDetail info=templates.getInfo("code-interpreter");  // 单个模板及其构建记录
+    boolean deleted=templates.delete("my-template");            // 未找到时返回 false
+```
+
+| 方法                                                | 说明                                        |
+|-----------------------------------------------------|-------------------------------------------|
+| `list()`                                            | 列出团队的模板，不分页                           |
+| `getInfo(String templateID)`                        | 查询单个模板及其构建记录；404 抛 `ApiException`         |
+| `delete(String templateID)`                         | 删除模板或快照；未找到返回 `false`                     |
+
+`TemplateInfo` 提供模板的资源规格、构建状态和使用计数（`getTemplateID()`、`getBuildID()`、`getNames()`、`isPublic()`、`getBuildStatus()`、`getCpuCount()`、`getMemoryMB()`、`getDiskSizeMB()`、`getEnvdVersion()`、`getBuildCount()`、`getSpawnCount()`、`getCreatedAt()`、`getUpdatedAt()`、`getLastSpawnedAt()`）；`TemplateDetail` 提供 `getTemplateID()`、`getNames()`、`isPublic()`、`getSpawnCount()`、三个时间戳和 `getBuilds()`（`List<TemplateBuild>`）。
+
+在 Kruise Agents 上，删除不存在的模板同样返回成功，因此 `delete` 在那里恒返回 `true`。
+
+### 更新网络配置（Network Update）
+
+`SandboxApi.updateNetwork` 用于替换运行中 sandbox 的出网配置——对应官方的 `sandbox.updateNetwork` / `SandboxApi.updateNetwork`：
+
+```java
+api.updateNetwork(sandboxID,new SandboxNetworkUpdateConfig()
+    .allowOut(Arrays.asList("10.0.0.0/8"))); // 整份出网配置被替换
+```
+
+`SandboxNetworkUpdateConfig`（生成模型，位于 `io.openkruise.agents.client.e2b.api.models`）包含 `allowOut`、`denyOut`、`rules` 和 `allowInternetAccess`。每次调用都会携带 `rules`，因此未重复传入的七层规则会被移除。Kruise Agents 在 sandbox 仍在创建中时返回 409，在 sandbox 不存在或处于不允许更新的状态时返回 404，配置无效时返回 400，均以 `ApiException` 抛出。在 Kruise Agents 上，`allowInternetAccess` 仅对以网络策略注解创建的 sandbox 生效（见第八节）。
 
 ---
 
@@ -122,11 +204,13 @@ Sandbox sandbox=api.create("code-interpreter");
 | `runBackground(String cmd, RunOptions options)` | **后台启动**：返回 `CommandHandle`，调用方决定何时等待 |
 | `list()`                                        | 列出所有运行中的进程，返回 `List<ProcessInfo>`     |
 | `kill(int pid)`                                 | 向指定 PID 发送 SIGKILL                    |
-| `sendInput(int pid, String data)`               | 向指定进程的 stdin 写入数据                     |
-| `sendSignal(int pid, Signal signal)`            | 向指定进程发送信号                             |
-| `closeStdin(int pid)`                           | 关闭指定进程的 stdin                         |
+| `sendInput(int pid, String data)`               | 向指定进程的 stdin 写入数据（每次调用一个请求）                  |
+| `sendSignal(int pid, Signal signal)`            | 向指定进程发送信号（`Signal.SIGNAL_SIGTERM` 等）；未找到返回 `false`          |
+| `closeStdin(int pid)`                           | 关闭指定进程的 stdin，即发送 EOF。需要 envd 支持（见第八节）      |
+| `streamInput(int pid)`                         | 打开一条有序输入流写入进程 stdin，返回 `CommandInputHandle`              |
+| `streamInput(int pid, StreamInputOpts options)` | 同上，并设置该流的时间上限                                 |
 | `connect(int pid)`                              | 重新连接到已运行的进程，订阅其后续输出                   |
-| `connect(int pid, ConnectOptions options)`      | 重连（带 per-call 选项，与 Start 相同的两层超时）        |
+| `connect(int pid, ConnectOptions options)`      | 重连（带 per-call 选项，与 Start 相同的两层超时，以及输出回调）             |
 
 ### RunOptions
 
@@ -135,10 +219,12 @@ RunOptions opts=new RunOptions()
     .envs(Map.of("LANG","C"))               // 环境变量
     .cwd("/tmp")                              // 工作目录
     .user("nobody")                           // 以该用户执行（镜像内须已存在，不含 ':'）；仅作用于 run/runBackground；不设置 = 默认（root）
+    .stdin(true)                              // 允许向进程 stdin 写入（sendInput、streamInput、closeStdin）
+    .tag("my-task")                           // 命令标签；list() 通过 ProcessInfo.getTag() 返回。不设置 = 不打标签
     .requestTimeoutMs(3000)                   // 等待命令启动的时间上限（毫秒）；命令启动后即解除。0 = 禁用该等待（Go：无禁用值）。不设置 = 客户端默认（60 秒）
     .timeoutMs(60000)                         // 整条命令流的时间上限（毫秒）：连接握手到结束事件。0 或不设置 = 不限制（E2B 官方 SDK 默认 60 秒，需要限制请显式设置）。超时只断流报错，进程仍在沙箱中运行
-    .onStdout(line->System.out.print(line)) // 流式 stdout 回调
-    .onStderr(line->System.err.print(line));// 流式 stderr 回调
+    .onStdout(line->System.out.print(line)) // 流式 stdout 回调，每到达一块数据调用一次
+    .onStderr(line->System.err.print(line));// 流式 stderr 回调，每到达一块数据调用一次
 ```
 
 ### ConnectOptions
@@ -150,6 +236,8 @@ RunOptions opts=new RunOptions()
 ConnectOptions opts = new ConnectOptions()
     .requestTimeoutMs(3000)                   // 等待 connect start event 的时间上限（毫秒）；事件到达即解除。0 = 禁用该等待（Go：无禁用值）。不设置 = 客户端默认（60 秒）
     .timeoutMs(60000)                         // 整条 connect 流的时间上限（毫秒）。0 或不设置 = 不限制。超时只断流报错，进程仍在沙箱中运行
+    .onStdout(chunk->System.out.print(chunk)) // stdout 回调，每到达一块数据调用一次（连接之前产生的输出不会重放）
+    .onStderr(chunk->System.err.print(chunk));// stderr 回调，每到达一块数据调用一次
 ```
 
 ### CommandResult
@@ -173,6 +261,8 @@ ConnectOptions opts = new ConnectOptions()
 | `kill()`              | 终止进程；当 envd 报告进程已不存在时抛出 `IllegalStateException`（未发出信号，完成 claim 会回滚） |
 | `disconnect()`        | 停止读取输出、不终止进程；阻塞中的 `waitForCompletion()` 会以异常失败 |
 | `close()`             | 关闭流和底层资源                  |
+
+句柄从 `runBackground()` / `connect()` 返回的那一刻起，就在后台线程上读取输出流，与官方 E2B SDK 一致：`RunOptions.onStdout` / `onStderr` 和 `ConnectOptions.onStdout` / `onStderr` 回调随数据到达即被调用，无需调用 `waitForCompletion()`。`waitForCompletion()` 只等待结束并返回累积的结果；它可以被调用多次，每次返回相同结果或抛出相同异常。当流在结束事件之前被切断时——`disconnect()` 之后、`timeoutMs` 到期、流出错——它失败且不返回结果；这些情况下 `isCompleted()` 始终为 `false`。回调在句柄的读线程上执行，不要在其中长时间阻塞。
 
 ### 示例
 
@@ -239,6 +329,92 @@ CommandResult res=h2.waitForCompletion();
 
 完整可运行的两阶段示例（后台启动 → 立即返回 → 断开 → 新进程重连 → 等待 → 读取结果文件 → kill）见本模块示例包（`io.openkruise.agents.client.examples`）的 `SandboxBackgroundCommandExample`；reconnect 阶段加 `-kill` 可用 `CommandHandle.kill()` 提前终止重连的进程（被杀进程上报 -1 退出码），而非等待其自然结束。
 
+### 输入流、信号与关闭 stdin
+
+`sendInput` 每次调用发送一块输入。对于交互式命令，用 `streamInput` 打开一条有序输入流，并通过返回的 `CommandInputHandle` 写入，对应官方的 `sandbox.commands.streamInput(pid)`：
+
+```java
+CommandHandle handle=sandbox.commands.runBackground("cat",new Commands.RunOptions().stdin(true));
+    int pid=(int)handle.getPid();
+
+    // 可选：new Commands.StreamInputOpts().timeoutMs(120000)
+    try (CommandInputHandle in=sandbox.commands.streamInput(pid)) {
+    in.send("hello ".getBytes(StandardCharsets.UTF_8)); // 只是把输入按调用顺序入队
+    in.send("world\n");                                  // String 重载（UTF-8）
+    } // close()：结束输入流，并等待运行时确认
+
+    // 向运行中的进程发送信号（未找到时与 kill 一样返回 false）
+    boolean sent=sandbox.commands.sendSignal(pid,Signal.SIGNAL_SIGTERM);
+
+    // 向以 stdin(true) 启动的进程发送 EOF。需要 envd 支持（见第八节）。
+    // 官方 SDK 把这个调用放在命令句柄上；这里与同样按 PID 寻址的 sendInput 放在一起。
+    sandbox.commands.closeStdin(pid);
+```
+
+| 方法                              | 说明                                                                                     |
+|-------------------------------------|-------------------------------------------------------------------------------------------------|
+| `send(byte[] data)` / `send(String data)` | 按调用顺序把输入入队。流已失败时抛 `SandboxException`；句柄已关闭或其流已结束时抛 `IllegalStateException` |
+| `close()`                           | 结束输入流并等待运行时确认；可多次调用。**不会**发送 EOF |
+
+- **结束输入流不等于向进程发送 EOF**：`cat` 会一直运行，直到 `closeStdin` 关闭其 stdin 或将其终止。
+- `StreamInputOpts.timeoutMs` 约束整条输入流。不设置时与官方 SDK 一样默认 60 秒，`0` 表示不限制，负数抛出 `IllegalArgumentException`。流空闲时客户端会发送保活。
+- 与官方 Python SDK 2.68.0 的差异：其同步版 `send_input` 一次接收一组数据块，没有输入流对象。本 SDK 在此以官方 JS SDK 为准。
+- 必须设置 `RunOptions.stdin(true)`，进程才能读取输入。
+- `RunOptions.tag("...")` 为命令打标签；`list()` 通过 `ProcessInfo.getTag()` 返回。
+
+### 伪终端（PTY）
+
+`sandbox.pty`（`Pty` 类型，也可通过 `RuntimeClient.pty` 获取）在伪终端中运行一个交互式 shell，对应官方的 `sandbox.pty.create` / `sandbox.pty.connect`。PTY 有自己的一套输入方法和自己的输出回调：其输出是一路字节流，投递给 `onData`——既不进入 stdout 回调，也不进入 `waitForCompletion()` 的结果。
+
+```java
+CommandHandle handle=sandbox.pty.create(new Pty.PtyCreateOptions()
+    .cols(80)
+    .rows(24)
+    .onData(data->System.out.print(new String(data,StandardCharsets.UTF_8)))
+    .timeoutMs(2*60*1000L)); // 不设置 = 默认 60 秒，0 = 不限制
+    int pid=(int)handle.getPid();
+
+    sandbox.pty.sendInput(pid,"echo hello\n".getBytes(StandardCharsets.UTF_8));
+    sandbox.pty.resize(pid,120,40);
+
+    // 通过一条有序流写入，而不是每块输入一个请求
+    try (CommandInputHandle in=sandbox.pty.streamInput(pid)) {
+    in.send("echo more\n");
+    }
+
+    handle.disconnect(); // shell 继续运行
+    CommandHandle h2=sandbox.pty.connect(pid,
+    new Pty.PtyConnectOptions().onData(data->System.out.print(new String(data,StandardCharsets.UTF_8))));
+    h2.kill();
+```
+
+| 方法                                                                  | 说明                                                              |
+|-------------------------------------------------------------------------|--------------------------------------------------------------------------|
+| `create(PtyCreateOptions options)`                                      | 在新 PTY 中启动交互式登录 shell（`/bin/bash -i -l`），返回该 shell 的 `CommandHandle` |
+| `connect(int pid)` / `connect(int pid, PtyConnectOptions options)`      | 按 PID 连接运行中的 PTY（PID 可由 `commands.list()` 列出）           |
+| `sendInput(int pid, byte[] data)`                                       | 向 PTY 发送输入（每次调用一个请求）                            |
+| `streamInput(int pid)` / `streamInput(int pid, StreamInputOpts options)` | 打开写入 PTY 的有序输入流（与 stdin 共用 `CommandInputHandle`） |
+| `resize(int pid, int cols, int rows)`                                   | 调整终端大小                                                      |
+| `kill(int pid)`                                                         | 以 SIGKILL 终止 PTY；未找到返回 `false`                 |
+
+```java
+Pty.PtyCreateOptions opts=new Pty.PtyCreateOptions()
+    .cols(80).rows(24)            // 终端大小
+    .onData(data->{/* ... */})    // 随数据到达接收 PTY 输出；不设置则丢弃输出
+    .timeoutMs(120000)            // 输出流的时间上限。不设置 = 默认 60 秒（与官方 SDK 一致）；0 = 不限制；负数抛出 IllegalArgumentException
+    .requestTimeoutMs(3000)      // 等待 PTY 启动的时间上限；0 = 禁用等待，不设置 = 客户端默认（60 秒）
+    .user("nobody")               // 以该用户运行 shell（规则同 RunOptions.user）
+    .envs(Map.of("LANG","C"))     // 环境变量；TERM、LANG、LC_ALL 默认为 xterm-256color 与 C.UTF-8
+    .cwd("/tmp");                 // 工作目录；不设置 = 该用户的 home 目录
+
+    Pty.PtyConnectOptions connectOpts=new Pty.PtyConnectOptions()
+    .onData(data->{/* ... */})    // 同上
+    .timeoutMs(120000)            // 语义同 PtyCreateOptions.timeoutMs
+    .requestTimeoutMs(3000);      // 语义同 PtyCreateOptions.requestTimeoutMs
+```
+
+返回的 `CommandHandle` 是该 shell 进程的句柄：`getPid()`、`waitForCompletion()`（等待 shell 退出）、`isCompleted()`、`disconnect()`（停止接收输出，shell 继续运行）和 `kill()`。
+
 ---
 
 ## 三、文件系统（Filesystem）
@@ -254,14 +430,15 @@ CommandResult res=h2.waitForCompletion();
 | `listDir(String path)`                 | 列出目录条目（depth=1）      |
 | `listDir(String path, int depth)`      | 列出目录条目（指定深度）         |
 | `makeDir(String path)`                 | 递归创建目录；已存在返回 `false` |
-| `move(String oldPath, String newPath)` | 重命名/移动文件或目录          |
+| `rename(String oldPath, String newPath)` | 重命名/移动文件或目录，返回 `EntryInfo`；服务端未返回信息时返回空的 `EntryInfo`（此时 `getType()` 返回 `null`），与官方 E2B Python SDK 2.68.0 一致 |
+| `move(String oldPath, String newPath)` | **已废弃**，`rename` 的别名；仅返回请求是否成功（`boolean`）         |
 
 **文件信息**
 
 | 方法                     | 说明                       |
 |------------------------|--------------------------|
 | `exists(String path)`  | 路径是否存在                   |
-| `getInfo(String path)` | 获取文件/目录信息，返回 `EntryInfo` |
+| `getInfo(String path)` | 获取文件/目录信息，返回 `EntryInfo`；服务端未返回信息时返回空的 `EntryInfo`（此时 `getType()` 返回 `null`），与官方 E2B Python SDK 2.68.0 一致 |
 
 **文件读写**
 
@@ -290,8 +467,9 @@ CommandResult res=h2.waitForCompletion();
 
 | 方法                                                                            | 说明           |
 |-------------------------------------------------------------------------------|--------------|
-| `watchDir(String path, Consumer<FilesystemEvent> onEvent)`                    | 监听目录变更事件     |
+| `watchDir(String path, Consumer<FilesystemEvent> onEvent)`                    | 监听目录变更事件（不递归）    |
 | `watchDir(String path, boolean recursive, Consumer<FilesystemEvent> onEvent)` | 监听目录变更（支持递归） |
+| `watchDir(String path, WatchOptions options)`                                 | 带选项监听：时间上限与 `onExit` 回调     |
 
 ### WatchHandle
 
@@ -300,13 +478,46 @@ CommandResult res=h2.waitForCompletion();
 | `stop()`      | 停止监听并关闭底层 HTTP 资源 |
 | `isStopped()` | 是否已停止             |
 
+### 目录监听（Directory Watching）
+
+`watchDir` 在后台线程上把目录的变更投递给回调，直到监听结束：
+
+```java
+CountDownLatch exited=new CountDownLatch(1);
+    AtomicReference<SandboxException> exitError=new AtomicReference<>();
+    WatchHandle watch=sandbox.files.watchDir("/tmp/work",new Filesystem.WatchOptions()
+    .recursive(true)
+    .timeoutMs(30*1000L)      // 不设置 = 默认 60 秒，0 = 不限制
+    .onEvent(event->System.out.printf("%s %s%n",event.getType(),event.getName())) // 例如 "CREATE sub/b.txt"
+    .onExit(error->{exitError.set(error);exited.countDown();}));
+    // ...
+    watch.stop();              // onExit 被调用一次，参数为 null
+    exited.await(15,TimeUnit.SECONDS); // exitError：结束监听的错误（超时、流失败），stop() 之后为 null
+```
+
+| `WatchOptions`                           | 说明                                                                                                      |
+|------------------------------------------|--------------------------------------------------------------------------------------------------------------|
+| `recursive(boolean)`                     | 同时监听子目录                                                                                                  |
+| `timeoutMs(long)`                        | 整个监听的时间上限。不设置 = 默认 60 秒；`0` = 不限制；负数抛出 `IllegalArgumentException`                            |
+| `requestTimeoutMs(long)`                 | 等待监听启动的时间上限。`0` = 禁用等待；不设置 = 客户端默认（60 秒）                                                 |
+| `onEvent(Consumer<FilesystemEvent>)`     | 每个事件到达时在监听的读线程上被调用                                                                              |
+| `onExit(Consumer<SandboxException>)`     | 监听结束时恰好调用一次：参数是结束监听的错误，`stop()` 之后为 `null`                                                |
+
+`WatchHandle.FilesystemEvent` 提供 `getName()`（变更条目的路径，相对于被监听的目录）和 `getType()`（`WatchHandle.FilesystemEventType`：`CHMOD`、`CREATE`、`REMOVE`、`RENAME`、`WRITE`）。
+
+- `watchDir` 在运行时确认监听后返回，事件随后投递。本 SDK 不认识的事件类型会被跳过。
+- 监听在调用 `WatchHandle.stop()`（`onExit(null)`）、`timeoutMs` 到期或流出错时结束。`stop()` 可多次调用。
+- `watchDir` 不支持 `include_entry` 与 `allow_network_mounts`。
+- 与官方 Python SDK 的差异：其同步版 `watch_dir` 返回一个句柄，需用 `get_new_events` 拉取事件，而不是传入回调。本 SDK 在此以官方 JS SDK 为准。
+
 ### 示例
 
 ```java
 // 目录操作
 sandbox.files.makeDir("/tmp/work");
     List<EntryInfo> entries=sandbox.files.listDir("/tmp");
-    sandbox.files.move("/tmp/old.txt","/tmp/new.txt");
+    EntryInfo renamed=sandbox.files.rename("/tmp/old.txt","/tmp/new.txt");
+    System.out.println(renamed.getPath());
     sandbox.files.remove("/tmp/work");
 
     // 文件读写
@@ -331,6 +542,12 @@ sandbox.files.makeDir("/tmp/work");
     WatchHandle wh=sandbox.files.watchDir("/tmp",true,event->
     System.out.printf("Event: %s %s%n",event.getType(),event.getName()));
     wh.stop();
+
+    // 带时间上限的目录监听
+    WatchHandle wh2=sandbox.files.watchDir("/tmp",new Filesystem.WatchOptions()
+    .timeoutMs(30000)
+    .onEvent(event->System.out.printf("Event: %s %s%n",event.getType(),event.getName())));
+    wh2.stop();
 ```
 
 ---
@@ -518,11 +735,11 @@ Execution result=sandbox.codeInterpreter.runCode("print('Hello from Python!')");
 | `.protocol(Protocol)`           | 路由协议，默认 `Protocol.NATIVE`                 |
 | `.apiURL(String)`               | **最高优先级**：直接覆盖 API base URL               |
 | `.sandboxBaseURL(String)`       | **最高优先级**：直接覆盖 sandbox envd base URL      |
-| `.requestTimeoutMs(long)`       | 单次请求（list/kill/sendInput）的超时（毫秒）；同时限制 Start/ConnectToProcess 等待命令启动的时长。0 = 禁用；默认 60000。`VolumeApi.create` 只对正值追加服务端等待 PVC 的时间，见 [VolumeApi](#八卷管理volumeapi) |
+| `.requestTimeoutMs(long)`       | 单次请求（list/kill/sendInput）的超时（毫秒）；同时限制 Start/ConnectToProcess 等待命令启动的时长。0 = 禁用；默认 60000。`VolumeApi.create` 只对正值追加服务端等待 PVC 的时间，见 [VolumeApi](#九卷管理volumeapi) |
 | `.port(int)`                    | envd 端口，默认 49983                          |
 | `.codeInterpreterPort(int)`     | 代码解释器端口，默认 49999                          |
 | `.debug(boolean)`               | 调试模式，kill/setTimeout 跳过实际调用               |
-| `.headers(Map<String, String>)` | 自定义请求头，随所有请求发送（sandbox 控制面、volume 控制面、envd 运行时）。按次传头见 [VolumeApi](#八卷管理volumeapi) |
+| `.headers(Map<String, String>)` | 自定义请求头，随所有请求发送（sandbox 控制面、volume 控制面、envd 运行时）。按次传头见 [VolumeApi](#九卷管理volumeapi) |
 | `.addHeader(String, String)`    | 添加单个自定义请求头，随所有请求发送，同 `.headers(...)`                |
 | `.httpClient(OkHttpClient)`     | 自定义 OkHttpClient，用于所有 HTTP 请求（代理、SSL、超时等） |
 
@@ -594,7 +811,34 @@ RuntimeConfig config=new RuntimeConfig.Builder()
 
 ---
 
-## 八、卷管理（VolumeApi）
+## 八、在 Kruise Agents 上与 E2B 官方 SDK 的差异
+
+本 API 以 E2B 官方 SDK 为准，本版本对照的是官方 E2B Python SDK 2.68.0。Kruise Agents 不支持的部分，在其上的表现如下（连接 E2B 云时遵循官方行为）：
+
+| 官方 SDK                                                    | 在 Kruise Agents 上                                                                                                    |
+|-----------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|
+| `secure`（`NewSandbox.secure`）                                   | 被忽略：Kruise Agents 与 E2B API 均不使用该字段                                               |
+| `mcp`（`NewSandbox.mcp`）                                        | 不生效                                                                                                            |
+| `network.allowPublicTraffic`（`SandboxNetworkConfig`）            | 不生效                                                                                                            |
+| `network.maskRequestHost`（`SandboxNetworkConfig`）              | 一旦设置即返回 400                                                                               |
+| `egressProxy`                                                   | 一旦设置即返回 400。本 SDK 无法设置它：`SandboxNetworkConfig` 没有该字段 |
+| `commands.closeStdin`（`Commands.closeStdin`）                    | 取决于沙箱中运行的 envd，见下文 |
+| `sandbox.updateNetwork`（`allowInternetAccess`）                 | 仅对以网络策略注解创建的 sandbox 生效，走旧 TrafficPolicy 后端的 sandbox 会忽略该字段；`allowOut`、`denyOut` 和 `rules` 在两种情况下都正常生效 |
+| Kruise Agents 上没有路由的端点（卷内容操作） | 404                                                                                          |
+
+- **`Commands.closeStdin` 需要 envd 支持。** 在 Kruise Agents 上，能否调用取决于目标沙箱中运行的 envd 是否实现 `CloseStdin` RPC。若未实现，调用会失败，不会向进程发送 EOF。无论是否支持该 RPC，使用 `CommandInputHandle.close` 结束输入流都不会发送 EOF。官方 E2B Python SDK 2.68.0 还会在管理面上报的 envd 版本低于 0.5.2 时直接报错。本 SDK 不做这项检查：Kruise Agents 上报的版本是固定值（sandbox 为 `0.2.10`，模板为 `0.1.1`），不随沙箱里实际运行的 envd 变化，按它检查会把所有 sandbox 都拒绝。
+- **`sendInput`、`closeStdin` 和 `streamInput` 是 `Commands` 的方法**（PTY 上是 `Pty` 的方法），按 PID 寻址；官方 SDK 把它们放在命令句柄上。`sendSignal` 同理。
+- **`connect` 与 `Pty.connect` 会校验运行时返回的 PID。** 返回的 PID 与请求的不一致时调用失败；Go SDK 则以运行时返回的 PID 为准。只有运行时把流挂到了另一个进程上时两者才有差别。
+- **新增流的默认时限为 60 秒。** `PtyCreateOptions.timeoutMs`、`PtyConnectOptions.timeoutMs`、`StreamInputOpts.timeoutMs` 和 `WatchOptions.timeoutMs` 遵循官方默认值：不设置即 60 秒，`0` 表示不限制，负数抛出 `IllegalArgumentException`（官方 SDK 以 0 表示“不限制”）。`RunOptions.timeoutMs` 和 `ConnectOptions.timeoutMs` 保持原有规则：不设置或 0 表示不限制。
+- **新增流的 `requestTimeoutMs(0)` 表示禁用等待。** `PtyCreateOptions.requestTimeoutMs`、`PtyConnectOptions.requestTimeoutMs` 和 `WatchOptions.requestTimeoutMs` 与 `RunOptions` 规则一致：不设置回落到客户端级请求超时，`0` 禁用等待，负数抛出 `IllegalArgumentException`。Go SDK 与此不同：那边 `RequestTimeout` 没有可以禁用等待的取值，零值和负值都回落到客户端级请求超时。
+- **`Keepalive-Ping-Interval` 只在新增的流上发送**：PTY 创建/连接、输入流和目录监听。既有的 `run`、`runBackground` 和 `connect` 请求暂不发送。
+- **`watchDir` 不支持 `include_entry` 与 `allow_network_mounts`。**
+- **快照与模板。** 在 Kruise Agents 上，`deleteSnapshot` 和 `TemplateApi.delete` 恒返回 `true`，即使快照或模板不存在。`TemplateApi.list` 一次返回全部模板，因为 Kruise Agents 不对模板分页。`list` 和 `getInfo` 读取的是 `/templates`，官方 SDK 使用 `/v2/templates`。创建快照只接受名称，不支持官方的 `mode`。对没有快照或不存在的 sandbox 调用 `listSnapshots` 返回空列表：Kruise Agents 对此返回 200，与 Go SDK 一致。
+- **模板构建与 `/v2/templates` 本 SDK 暂未封装。** Kruise Agents master 已提供这些路由（模板预留与构建、构建状态、文件上传、分页的 `GET /v2/templates`、模板别名）；不含这些路由的 Kruise Agents 版本返回 404。`TemplateApi` 仍读取 `/templates`。
+
+---
+
+## 九、卷管理（VolumeApi）
 
 `VolumeApi` 在控制面管理卷：创建、连接、查询、列出、销毁。官方 E2B SDK 的卷内容操作（读、写、列文件）不在本客户端内：Agents 服务端没有卷内容 API。请在挂载了卷的 sandbox 内读写卷文件。
 

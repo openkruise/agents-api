@@ -29,6 +29,21 @@ public class RuntimeConfig {
     public static final int DEFAULT_RUNTIME_PORT = 49983;
     public static final int DEFAULT_CODE_INTERPRETER_PORT = 49999;
 
+    /** Default time limit in milliseconds of the long-lived streams that
+     * default to a limit (PTY output, input stream, directory watch), like
+     * the official E2B SDK. Their per-call option overrides it; zero on
+     * the option means no limit. */
+    public static final long DEFAULT_STREAM_TIMEOUT_MS = 60_000L;
+    /** How long in milliseconds such a stream may stay idle before the SDK
+     * sends a keepalive on it. */
+    public static final long KEEPALIVE_PING_INTERVAL_MS = 50_000L;
+    /** Request header asking the runtime to send keepalives on the stream
+     * (in seconds), so that an idle stream is not dropped by a proxy in
+     * between. */
+    public static final String KEEPALIVE_PING_INTERVAL_HEADER = "Keepalive-Ping-Interval";
+    /** The value sent for {@link #KEEPALIVE_PING_INTERVAL_HEADER}. */
+    public static final String KEEPALIVE_PING_INTERVAL_HEADER_VALUE = "50";
+
     private final String domain;
     private final String scheme;
     private final String runtimeToken;

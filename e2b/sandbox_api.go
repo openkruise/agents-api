@@ -1,7 +1,9 @@
 package e2b
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -47,7 +49,36 @@ type SandboxMetrics struct {
 
 // SnapshotInfo represents snapshot information.
 type SnapshotInfo struct {
+	// SnapshotID identifies the snapshot. It can be passed to Create as the
+	// template to create a sandbox from the snapshot.
 	SnapshotID string
+	// Names holds the full names of the snapshot template. Kruise Agents
+	// currently returns an empty list.
+	Names []string
+}
+
+// SnapshotListResult represents the result of listing snapshots with pagination support.
+type SnapshotListResult struct {
+	Snapshots []SnapshotInfo
+	NextToken string
+}
+
+// CreateSnapshotOpts contains options for creating a snapshot.
+type CreateSnapshotOpts struct {
+	// Name is an optional name of the snapshot template. Kruise Agents
+	// accepts it but does not use it: a snapshot is identified by its
+	// SnapshotID only.
+	Name string
+}
+
+// ListSnapshotsOpts contains options for listing snapshots.
+type ListSnapshotsOpts struct {
+	// SandboxID filters snapshots by the sandbox they were created from.
+	SandboxID string
+	// NextToken is the cursor to start the list from (for pagination).
+	NextToken string
+	// Limit is the maximum number of items to return per page.
+	Limit int32
 }
 
 // SandboxCreateResponse represents the response from creating a sandbox.
@@ -318,6 +349,76 @@ func (s *SandboxApi) ConnectSandbox(ctx context.Context, sandboxID string, timeo
 	return resp, nil
 }
 
+// CreateSnapshot creates a snapshot of a running sandbox.
+// The returned SnapshotID can be passed to Create to create a new sandbox from the snapshot.
+func (s *SandboxApi) CreateSnapshot(ctx context.Context, sandboxID string, opts ...CreateSnapshotOpts) (*SnapshotInfo, error) {
+	// The request body is always sent: the management API rejects an empty body.
+	body := api.NewSandboxesSandboxIDSnapshotsPostRequest()
+	if len(opts) > 0 && opts[0].Name != "" {
+		body.SetName(opts[0].Name)
+	}
+
+	resp, httpResp, err := s.apiClient.SandboxesApi.SandboxesSandboxIDSnapshotsPost(ctx, sandboxID).
+		SandboxesSandboxIDSnapshotsPostRequest(*body).Execute()
+	if err != nil {
+		if httpResp != nil && httpResp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("sandbox %s not found", sandboxID)
+		}
+		return nil, fmt.Errorf("failed to create snapshot: %w", err)
+	}
+
+	return &SnapshotInfo{
+		SnapshotID: resp.GetSnapshotID(),
+		Names:      resp.GetNames(),
+	}, nil
+}
+
+// ListSnapshots lists snapshots with pagination support.
+// Returns a SnapshotListResult containing the snapshots and a NextToken for fetching the next page.
+func (s *SandboxApi) ListSnapshots(ctx context.Context, opts ...ListSnapshotsOpts) (*SnapshotListResult, error) {
+	req := s.apiClient.SnapshotsApi.SnapshotsGet(ctx)
+
+	if len(opts) > 0 {
+		o := opts[0]
+		if o.SandboxID != "" {
+			req = req.SandboxID(o.SandboxID)
+		}
+		if o.NextToken != "" {
+			req = req.NextToken(o.NextToken)
+		}
+		if o.Limit > 0 {
+			req = req.Limit(o.Limit)
+		}
+	}
+
+	resp, httpResp, err := req.Execute()
+	if err != nil {
+		return nil, fmt.Errorf("failed to list snapshots: %w", err)
+	}
+
+	snapshots := make([]SnapshotInfo, len(resp))
+	for i, snapshot := range resp {
+		snapshots[i] = SnapshotInfo{
+			SnapshotID: snapshot.GetSnapshotID(),
+			Names:      snapshot.GetNames(),
+		}
+	}
+
+	// Extract nextToken from response header for pagination
+	nextToken := httpResp.Header.Get("x-next-token")
+
+	return &SnapshotListResult{
+		Snapshots: snapshots,
+		NextToken: nextToken,
+	}, nil
+}
+
+// DeleteSnapshot deletes a snapshot by its ID.
+// Returns true if the snapshot was deleted, false if it was not found.
+func (s *SandboxApi) DeleteSnapshot(ctx context.Context, snapshotID string) (bool, error) {
+	return NewTemplateApi(s.config).Delete(ctx, snapshotID)
+}
+
 // Pause pauses a sandbox.
 func (s *SandboxApi) Pause(ctx context.Context, sandboxID string) (string, error) {
 	httpResp, err := s.apiClient.SandboxesApi.SandboxesSandboxIDPausePost(ctx, sandboxID).Execute()
@@ -334,6 +435,63 @@ func (s *SandboxApi) Pause(ctx context.Context, sandboxID string) (string, error
 	}
 
 	return sandboxID, nil
+}
+
+// SandboxNetworkUpdate describes the egress configuration that replaces the
+// current one of a sandbox, as SandboxNetworkUpdate does in the official E2B
+// Python SDK 2.68.0. The configuration is replaced as a whole: fields that are
+// left out are cleared on the server.
+type SandboxNetworkUpdate struct {
+	// AllowOut lists the destinations egress traffic may reach. Each entry is a
+	// CIDR block, an IP address or a domain name. Allowed entries take
+	// precedence over denied ones.
+	AllowOut []string `json:"allowOut,omitempty"`
+	// DenyOut lists the destinations egress traffic may not reach. Each entry is
+	// a CIDR block or an IP address.
+	DenyOut []string `json:"denyOut,omitempty"`
+	// Rules holds the per-domain transformations of egress requests. A nil map
+	// keeps the existing rules, an empty one clears them.
+	Rules map[string][]SandboxNetworkRule `json:"rules,omitempty"`
+	// AllowInternetAccess is applied only to sandboxes created with the
+	// network-policy annotation; Kruise Agents ignores it on sandboxes managed
+	// through the legacy TrafficPolicy backend.
+	AllowInternetAccess *bool `json:"allow_internet_access,omitempty"`
+}
+
+// SandboxNetworkRule is one transformation applied to the egress requests of a domain.
+type SandboxNetworkRule struct {
+	// Transform describes the changes made to the requests.
+	Transform *SandboxNetworkTransform `json:"transform,omitempty"`
+}
+
+// SandboxNetworkTransform describes the changes made to the egress requests of a domain.
+type SandboxNetworkTransform struct {
+	// Headers maps header names to the values that replace the existing ones.
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
+// UpdateNetwork replaces the network configuration of a sandbox, as
+// sandbox.update_network does in the official E2B Python SDK 2.68.0.
+// Kruise Agents answers 409 while the sandbox is still being created, 404 when it
+// does not exist or is not in a state that allows the update, and 400 for an
+// invalid configuration.
+//
+// The generated client has no method for this endpoint, so the request is sent
+// directly, like the template reads.
+func (s *SandboxApi) UpdateNetwork(ctx context.Context, sandboxID string, network SandboxNetworkUpdate) error {
+	payload, err := json.Marshal(network)
+	if err != nil {
+		return fmt.Errorf("failed to update network: %w", err)
+	}
+	resource := "/sandboxes/" + url.PathEscape(sandboxID) + "/network"
+	if err := sendManagementRequest(ctx, s.apiClient.GetConfig(), http.MethodPut, resource, bytes.NewReader(payload), nil); err != nil {
+		if isErrorStatus(err, http.StatusNotFound) {
+			return fmt.Errorf("sandbox %s not found", sandboxID)
+		}
+		return fmt.Errorf("failed to update network: %w", err)
+	}
+
+	return nil
 }
 
 // CreateSandboxOpts contains options for creating a sandbox.

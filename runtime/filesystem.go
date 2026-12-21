@@ -51,7 +51,16 @@ type WriteInfo struct {
 
 // Filesystem provides filesystem operations in the sandbox over the official
 type Filesystem struct {
-	Rpc             filesystemconnect.FilesystemClient
+	// Rpc is the client used for request/response filesystem RPCs (ListDir,
+	// Stat, Move...). Its HTTP client carries the client-level request
+	// timeout.
+	Rpc filesystemconnect.FilesystemClient
+	// StreamRPC is the client used for the streaming filesystem RPC
+	// (WatchDir). It is built on the streaming HTTP client with no overall
+	// timeout, so a long watch is not cut off by the client-level request
+	// timeout; the wait for the watch to start is bounded separately (see
+	// WatchOpts.RequestTimeout). It falls back to Rpc when unset.
+	StreamRPC       filesystemconnect.FilesystemClient
 	httpClient      *http.Client
 	streamingClient *http.Client // no overall timeout; for streaming responses
 	runtimeURL      string
@@ -62,15 +71,21 @@ type Filesystem struct {
 // NewFilesystem creates a new Filesystem instance backed by the gRPC client
 // and HTTP client for file content read/write.
 // streamingClient is used for streaming operations (Timeout=0); if nil,
-// ReadStream falls back to httpClient.
+// ReadStream falls back to httpClient and WatchDir to the RPC client, which
+// the client-level request timeout then cuts off.
 func NewFilesystem(rpc filesystemconnect.FilesystemClient, httpClient, streamingClient *http.Client, runtimeURL string, headers map[string]string) *Filesystem {
 	// Pre-parse the base file URL to avoid repeated parsing on every request.
 	baseURL, err := url.Parse(runtimeURL + runtimeFilesRoute)
 	if err != nil {
 		baseURL = &url.URL{} // fallback; buildFileReadRequest will surface a clear error
 	}
+	streamRPC := rpc
+	if streamingClient != nil {
+		streamRPC = filesystemconnect.NewFilesystemClient(streamingClient, runtimeURL)
+	}
 	return &Filesystem{
 		Rpc:             rpc,
+		StreamRPC:       streamRPC,
 		httpClient:      httpClient,
 		streamingClient: streamingClient,
 		runtimeURL:      runtimeURL,
@@ -272,6 +287,8 @@ func (f *Filesystem) Exists(ctx context.Context, path string) (bool, error) {
 }
 
 // GetInfo returns information about a file or directory.
+// As in the official E2B Python SDK 2.68.0, a runtime that reports no entry
+// yields an empty EntryInfo rather than an error.
 func (f *Filesystem) GetInfo(ctx context.Context, path string) (*EntryInfo, error) {
 	req := connect.NewRequest(&filesystem.StatRequest{Path: path})
 	f.setRPCHeaders(req)
@@ -281,7 +298,7 @@ func (f *Filesystem) GetInfo(ctx context.Context, path string) (*EntryInfo, erro
 		return nil, fmt.Errorf("failed to get file info: %w", err)
 	}
 
-	info := convertEntryInfo(resp.Msg.Entry)
+	info := convertOptionalEntryInfo(resp.Msg.Entry)
 	return &info, nil
 }
 
@@ -299,6 +316,8 @@ func (f *Filesystem) Remove(ctx context.Context, path string) error {
 }
 
 // Rename renames/moves a file or directory.
+// As in the official E2B Python SDK 2.68.0, a runtime that reports no entry
+// yields an empty EntryInfo rather than an error.
 func (f *Filesystem) Rename(ctx context.Context, oldPath, newPath string) (*EntryInfo, error) {
 	req := connect.NewRequest(&filesystem.MoveRequest{
 		Source:      oldPath,
@@ -311,7 +330,7 @@ func (f *Filesystem) Rename(ctx context.Context, oldPath, newPath string) (*Entr
 		return nil, fmt.Errorf("failed to rename: %w", err)
 	}
 
-	info := convertEntryInfo(resp.Msg.Entry)
+	info := convertOptionalEntryInfo(resp.Msg.Entry)
 	return &info, nil
 }
 
@@ -342,6 +361,15 @@ func mapFileType(ft filesystem.FileType) EntryType {
 	default:
 		return ""
 	}
+}
+
+// convertOptionalEntryInfo converts an entry the runtime may leave unset to an
+// empty EntryInfo.
+func convertOptionalEntryInfo(entry *filesystem.EntryInfo) EntryInfo {
+	if entry == nil {
+		return EntryInfo{}
+	}
+	return convertEntryInfo(entry)
 }
 
 func convertEntryInfo(entry *filesystem.EntryInfo) EntryInfo {
@@ -389,6 +417,16 @@ func (f *Filesystem) buildFileReadRequest(ctx context.Context, path string, user
 	}
 	f.setHTTPHeaders(req)
 	return req, nil
+}
+
+// resolvedStreamRPC returns the client for the streaming filesystem RPC,
+// falling back to Rpc when StreamRPC is unset, as a Filesystem constructed as
+// a struct literal leaves it.
+func (f *Filesystem) resolvedStreamRPC() filesystemconnect.FilesystemClient {
+	if f.StreamRPC != nil {
+		return f.StreamRPC
+	}
+	return f.Rpc
 }
 
 func (f *Filesystem) setRPCHeaders(req interface{ Header() http.Header }) {

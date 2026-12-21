@@ -3,7 +3,6 @@ package runtime
 import (
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -26,8 +25,8 @@ type ProcessInfo struct {
 
 // Commands provides command execution functionality in the sandbox via the
 // envd process service: a unary client for request/response RPCs (List, Kill,
-// SendStdin) and a streaming client for command output subscriptions
-// (Start, ConnectToProcess).
+// SendSignal, SendStdin, CloseStdin) and a streaming client for the streaming
+// process RPCs (Start, ConnectToProcess, StreamInput).
 type Commands struct {
 	// Rpc is the unary client used for request/response process RPCs
 	// (List, Kill, SendStdin). Its HTTP client carries the client-level
@@ -73,6 +72,14 @@ func NewCommandsWithStreaming(rpc, streamRPC processconnect.ProcessClient, heade
 	}
 }
 
+// pidSelector selects a process by PID, the selector used by every per-pid
+// process RPC of this SDK.
+func pidSelector(pid uint32) *process.ProcessSelector {
+	return &process.ProcessSelector{
+		Selector: &process.ProcessSelector_Pid{Pid: pid},
+	}
+}
+
 // List lists all running commands and PTY sessions.
 func (c *Commands) List(ctx context.Context) ([]ProcessInfo, error) {
 	req := connect.NewRequest(&process.ListRequest{})
@@ -106,12 +113,22 @@ func (c *Commands) List(ctx context.Context) ([]ProcessInfo, error) {
 }
 
 // Kill kills a running command by PID using SIGKILL.
+// It returns false when no process with that PID exists.
 func (c *Commands) Kill(ctx context.Context, pid uint32) (bool, error) {
+	return c.sendSignal(ctx, pid, process.Signal_SIGNAL_SIGKILL, "kill process")
+}
+
+// SendSignal sends a signal to a running command by PID: one of the
+// process.Signal values envd defines (SIGNAL_SIGTERM, SIGNAL_SIGKILL).
+// It returns false when no process with that PID exists, matching Kill.
+func (c *Commands) SendSignal(ctx context.Context, pid uint32, signal process.Signal) (bool, error) {
+	return c.sendSignal(ctx, pid, signal, "send signal")
+}
+
+func (c *Commands) sendSignal(ctx context.Context, pid uint32, signal process.Signal, action string) (bool, error) {
 	req := connect.NewRequest(&process.SendSignalRequest{
-		Process: &process.ProcessSelector{
-			Selector: &process.ProcessSelector_Pid{Pid: pid},
-		},
-		Signal: process.Signal_SIGNAL_SIGKILL,
+		Process: pidSelector(pid),
+		Signal:  signal,
 	})
 	c.setHeaders(req)
 
@@ -120,7 +137,7 @@ func (c *Commands) Kill(ctx context.Context, pid uint32) (bool, error) {
 		if connectErr, ok := err.(*connect.Error); ok && connectErr.Code() == connect.CodeNotFound {
 			return false, nil
 		}
-		return false, fmt.Errorf("failed to kill process: %w", err)
+		return false, fmt.Errorf("failed to %s: %w", action, err)
 	}
 
 	return true, nil
@@ -129,9 +146,7 @@ func (c *Commands) Kill(ctx context.Context, pid uint32) (bool, error) {
 // SendStdin sends data to a command's stdin.
 func (c *Commands) SendStdin(ctx context.Context, pid uint32, data string) error {
 	req := connect.NewRequest(&process.SendInputRequest{
-		Process: &process.ProcessSelector{
-			Selector: &process.ProcessSelector_Pid{Pid: pid},
-		},
+		Process: pidSelector(pid),
 		Input: &process.ProcessInput{
 			Input: &process.ProcessInput_Stdin{
 				Stdin: []byte(data),
@@ -146,6 +161,41 @@ func (c *Commands) SendStdin(ctx context.Context, pid uint32, data string) error
 	}
 
 	return nil
+}
+
+// CloseStdin closes a command's stdin, signalling EOF to the process. The
+// command must have been started with RunOpts.Stdin enabled.
+//
+// 此方法依赖目标沙箱中运行的 envd 实现 CloseStdin RPC。
+// 若 envd 未实现该 RPC，调用会返回错误，不会发送 EOF。
+func (c *Commands) CloseStdin(ctx context.Context, pid uint32) error {
+	req := connect.NewRequest(&process.CloseStdinRequest{
+		Process: pidSelector(pid),
+	})
+	c.setHeaders(req)
+
+	_, err := c.Rpc.CloseStdin(ctx, req)
+	if err != nil {
+		return fmt.Errorf("failed to close stdin: %w", err)
+	}
+
+	return nil
+}
+
+// StreamInput opens an ordered, long-lived input stream to a command's stdin
+// and starts feeding it right away. Input is delivered in Send order, unlike
+// SendStdin whose every call is a separate request.
+//
+// Sending input only queues it: a failure of the stream surfaces from the
+// next Send or from Close. Close ends the stream and waits for the runtime
+// to acknowledge it; it does not signal EOF to the process — use CloseStdin
+// for that.
+func (c *Commands) StreamInput(ctx context.Context, pid uint32, opts ...StreamInputOpts) *CommandInputHandle {
+	opt := StreamInputOpts{}
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	return newCommandInputHandle(c, pid, false, opt, ctx)
 }
 
 // RunOpts contains options for running a command.
@@ -170,6 +220,10 @@ type RunOpts struct {
 	Shell string
 	// Stdin enables stdin for the command.
 	Stdin bool
+	// Tag labels the command. The runtime reports it back in List and it
+	// can select the process in requests that address a process by tag.
+	// Empty leaves the command untagged.
+	Tag string
 	// RequestTimeout is the time limit for waiting the command to start —
 	// the wait until envd confirms with a start event. Once the start event
 	// arrives the limit is disarmed and does not restrict how long the
@@ -193,9 +247,9 @@ type RunOpts struct {
 	// process keeps running in the sandbox (kill it explicitly via
 	// Commands.Kill or CommandHandle.Kill).
 	Timeout time.Duration
-	// OnStdout is called for each stdout chunk (foreground only).
+	// OnStdout is called for each stdout chunk, as the chunk arrives.
 	OnStdout func(string)
-	// OnStderr is called for each stderr chunk (foreground only).
+	// OnStderr is called for each stderr chunk, as the chunk arrives.
 	OnStderr func(string)
 }
 
@@ -211,14 +265,16 @@ func (c *Commands) Run(ctx context.Context, cmd string, opts ...RunOpts) (*Comma
 		return nil, err
 	}
 
-	return handle.Wait(opt.OnStdout, opt.OnStderr)
+	return handle.Wait()
 }
 
 // Start starts a command and returns a CommandHandle for interacting with it.
-// The handle keeps the stream's child context (and the opt.Timeout timer)
-// alive until Wait/Disconnect completes or the returned handle is otherwise
-// released; dropping the handle without either leaves them to the parent
-// context — call Wait or Disconnect to release them deterministically.
+// The handle reads the command's output from the moment it is returned: the
+// RunOpts callbacks are invoked as output arrives, without Wait. The handle
+// keeps the stream's child context (and the opt.Timeout timer) alive until
+// the command ends, its stream fails or Disconnect is called; dropping the
+// handle without either leaves them to the parent context — call
+// Disconnect to release them deterministically.
 func (c *Commands) Start(ctx context.Context, cmd string, opts ...RunOpts) (*CommandHandle, error) {
 	opt := RunOpts{}
 	if len(opts) > 0 {
@@ -241,10 +297,15 @@ func (c *Commands) Start(ctx context.Context, cmd string, opts ...RunOpts) (*Com
 		processConfig.Envs = opt.Envs
 	}
 
-	req := connect.NewRequest(&process.StartRequest{
+	startReq := &process.StartRequest{
 		Process: processConfig,
 		Stdin:   &opt.Stdin,
-	})
+	}
+	if opt.Tag != "" {
+		tag := opt.Tag
+		startReq.Tag = &tag
+	}
+	req := connect.NewRequest(startReq)
 	c.setHeaders(req)
 	if opt.User != "" {
 		if strings.ContainsRune(opt.User, ':') {
@@ -253,100 +314,12 @@ func (c *Commands) Start(ctx context.Context, cmd string, opts ...RunOpts) (*Com
 		req.Header().Set("Authorization", userAuthHeader(opt.User))
 	}
 
-	// The output stream runs on the streaming HTTP client, which sets no
-	// overall timeout (Config.StreamingHTTPClient uses Timeout: 0); the child
-	// context still inherits any deadline on ctx. The request-timeout
-	// watchdog below cancels it while waiting for the start event and is
-	// disarmed as soon as the start event arrives, so it never limits how
-	// long the command may keep running afterwards.
-	streamCtx, cancelStream := context.WithCancel(ctx)
-	if opt.Timeout > 0 {
-		// RunOpts.Timeout bounds the whole stream: the handshake, the wait
-		// for the start event and the output streaming until the end event.
-		// It runs on a child context with a deadline; cancelStream is
-		// chained so the handle's releaseStream releases both contexts.
-		var cancelDeadline context.CancelFunc
-		streamCtx, cancelDeadline = context.WithTimeout(streamCtx, opt.Timeout)
-		baseCancel := cancelStream
-		cancelStream = func() { cancelDeadline(); baseCancel() }
-	}
-	requestTimeout := opt.RequestTimeout
-	if requestTimeout <= 0 {
-		requestTimeout = c.resolvedRequestTimeout()
-	}
-	watchdogTimedOut := func(t *time.Timer) string {
-		// Timer.Stop returns false when the timer already fired, so the
-		// first Stop call distinguishes a request timeout from other
-		// stream errors. The message names the source that actually armed
-		// the watchdog: the per-call option, or the client-level fallback.
-		if !t.Stop() {
-			source := "client-level request timeout"
-			if opt.RequestTimeout > 0 {
-				source = "RunOpts.RequestTimeout"
-			}
-			return fmt.Sprintf("timed out after %s waiting for the start event (%s; the process may still be running in the sandbox)", requestTimeout, source)
-		}
-		return ""
-	}
-	overallTimedOut := func(err error) string {
-		// The deadline child context surfaces as context.DeadlineExceeded
-		// from either the opening RPC or the stream reads. The ctx.Err() ==
-		// nil guard prevents misattribution: when the caller's own context
-		// deadline fires, cancellation propagates DeadlineExceeded to this
-		// child too, but then ctx.Err() is non-nil and the error belongs to
-		// the caller, not to RunOpts.Timeout.
-		if opt.Timeout > 0 && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			return fmt.Sprintf("timed out after %s (RunOpts.Timeout; the process may still be running in the sandbox)", opt.Timeout)
-		}
-		return ""
-	}
-	// Arm the watchdog before the blocking RPC call: StreamRPC.Start waits
-	// for the response headers inside client.Do, so the watchdog must
-	// already be running to bound that wait. Inherent narrow race: when
-	// the watchdog fires in the same instant the start event arrives, the
-	// stream is canceled and Start may succeed while Wait reports a plain
-	// context-canceled stream error instead of a timeout message. The
-	// window is microseconds, nothing leaks; accepted.
-	watchdog := time.AfterFunc(requestTimeout, cancelStream)
-
-	stream, err := c.resolvedStreamRPC().Start(streamCtx, req)
+	requestTimeout, requestTimeoutSource := c.requestTimeoutFor(opt.RequestTimeout, "RunOpts.RequestTimeout")
+	overall := &overallTimeout{limit: opt.Timeout, source: "RunOpts.Timeout"}
+	pid, stream, cancelStream, err := c.startProcess(ctx, req, overall, requestTimeout, requestTimeoutSource, "start command")
 	if err != nil {
-		cancelStream()
-		if msg := watchdogTimedOut(watchdog); msg != "" {
-			return nil, errors.New(msg)
-		}
-		if msg := overallTimedOut(err); msg != "" {
-			return nil, errors.New(msg)
-		}
-		return nil, fmt.Errorf("failed to start command: %w", err)
+		return nil, err
 	}
-
-	if !stream.Receive() {
-		cancelStream()
-		stream.Close()
-		if msg := watchdogTimedOut(watchdog); msg != "" {
-			return nil, errors.New(msg)
-		}
-		if err := stream.Err(); err != nil {
-			if msg := overallTimedOut(err); msg != "" {
-				return nil, errors.New(msg)
-			}
-			return nil, fmt.Errorf("failed to receive start event: %w", err)
-		}
-		return nil, fmt.Errorf("stream closed without start event")
-	}
-	// Start event arrived — disarm the request watchdog; the rest of the
-	// stream is not bounded by it.
-	watchdog.Stop()
-
-	startEvent := stream.Msg()
-	if startEvent.GetEvent() == nil || startEvent.GetEvent().GetStart() == nil {
-		cancelStream()
-		stream.Close()
-		return nil, fmt.Errorf("expected start event, got: %v", startEvent)
-	}
-
-	pid := startEvent.GetEvent().GetStart().GetPid()
 
 	// Kill decouples from the stream context: after a timeout or cancel
 	// cuts the stream (or the caller's context dies), killing the process
@@ -356,10 +329,115 @@ func (c *Commands) Start(ctx context.Context, cmd string, opts ...RunOpts) (*Com
 	// the parent), so trace spans and context-carried credentials still
 	// reach the kill RPC; only the cancellation/deadline is shed, which is
 	// what lets the kill outlive a stream that was already cut.
-	return NewCommandHandle(pid, stream, func() bool {
+	handleKill := func() bool {
 		killed, _ := c.Kill(context.WithoutCancel(ctx), pid)
 		return killed
-	}, cancelStream).withTimeout(opt.Timeout), nil
+	}
+	return newStartCommandHandle(pid, stream, handleKill, cancelStream, overall,
+		commandCallbacks{stdout: opt.OnStdout, stderr: opt.OnStderr}), nil
+}
+
+// startProcess opens a Start stream for req and waits for its start event. It
+// returns the started PID, the stream positioned after the start event and
+// the function releasing the stream's context, for the caller's handle to own.
+func (c *Commands) startProcess(
+	ctx context.Context,
+	req *connect.Request[process.StartRequest],
+	overall *overallTimeout,
+	requestTimeout time.Duration,
+	requestTimeoutSource string,
+	action string,
+) (uint32, *connect.ServerStreamForClient[process.StartResponse], context.CancelFunc, error) {
+	var (
+		stream     *connect.ServerStreamForClient[process.StartResponse]
+		startEvent *process.StartResponse
+	)
+	cancelStream, err := c.openEventStream(ctx, overall, requestTimeout, requestTimeoutSource, "start event", func(streamCtx context.Context) error {
+		s, err := c.resolvedStreamRPC().Start(streamCtx, req)
+		if err != nil {
+			return fmt.Errorf("failed to %s: %w", action, err)
+		}
+		if !s.Receive() {
+			s.Close()
+			if err := s.Err(); err != nil {
+				return fmt.Errorf("failed to receive start event: %w", err)
+			}
+			return fmt.Errorf("stream closed without start event")
+		}
+		stream = s
+		startEvent = s.Msg()
+		return nil
+	})
+	if err != nil {
+		return 0, nil, nil, err
+	}
+
+	if startEvent.GetEvent() == nil || startEvent.GetEvent().GetStart() == nil {
+		cancelStream()
+		stream.Close()
+		return 0, nil, nil, fmt.Errorf("expected start event, got: %v", startEvent)
+	}
+
+	return startEvent.GetEvent().GetStart().GetPid(), stream, cancelStream, nil
+}
+
+// openEventStream opens a process output stream (Start or Connect) and waits
+// for its start event. open issues the request on the context derived here and
+// returns an already-wrapped error when the stream or its first event could
+// not be received. On success it returns the function releasing the stream's
+// context, for the handle to own.
+func (c *Commands) openEventStream(
+	ctx context.Context,
+	overall *overallTimeout,
+	requestTimeout time.Duration,
+	requestTimeoutSource string,
+	event string,
+	open func(streamCtx context.Context) error,
+) (context.CancelFunc, error) {
+	// The output stream runs on the streaming HTTP client, which sets no
+	// overall timeout (Config.StreamingHTTPClient uses Timeout: 0); the child
+	// context still inherits any deadline on ctx. The request-timeout
+	// watchdog below cancels it while waiting for the start event and is
+	// disarmed as soon as the start event arrives, so it never limits how
+	// long the command may keep running afterwards.
+	streamCtx, cancelStream := overall.arm(ctx)
+	// Arm the watchdog before the blocking RPC call: the opening RPC waits
+	// for the response headers inside client.Do, so the watchdog must
+	// already be running to bound that wait. Inherent narrow race: when
+	// the watchdog fires in the same instant the start event arrives, the
+	// stream is canceled and opening may succeed while the handle reports a
+	// plain context-canceled stream error instead of a timeout message. The
+	// window is microseconds, nothing leaks; accepted.
+	watchdog := time.AfterFunc(requestTimeout, cancelStream)
+
+	if err := open(streamCtx); err != nil {
+		cancelStream()
+		// Timer.Stop returns false when the timer already fired, so the
+		// first Stop call distinguishes a request timeout from other stream
+		// errors.
+		if !watchdog.Stop() {
+			return nil, fmt.Errorf("timed out after %s waiting for the %s (%s; the process may still be running in the sandbox)", requestTimeout, event, requestTimeoutSource)
+		}
+		if err := overall.err(); err != nil {
+			return nil, err
+		}
+		return nil, err
+	}
+	// Start event arrived — disarm the request watchdog; the rest of the
+	// stream is not bounded by it.
+	watchdog.Stop()
+
+	return cancelStream, nil
+}
+
+// requestTimeoutFor resolves the limit for opening a stream: the per-call
+// option when set, else the client-level request timeout. It also returns
+// the user-facing source named in the timeout message.
+func (c *Commands) requestTimeoutFor(perCall time.Duration, source string) (time.Duration, string) {
+	if perCall > 0 {
+		return perCall, source
+	}
+	return c.resolvedRequestTimeout(), "client-level request timeout"
 }
 
 // resolvedRequestTimeout returns the effective client-level request timeout.
@@ -408,99 +486,64 @@ type ConnectOpts struct {
 	// the process keeps running in the sandbox (kill it explicitly via
 	// Commands.Kill or CommandHandle.Kill).
 	Timeout time.Duration
+	// OnStdout is called for each stdout chunk of the process, as the chunk
+	// arrives. Output produced before the connection was opened is not
+	// replayed.
+	OnStdout func(string)
+	// OnStderr is called for each stderr chunk of the process, as the chunk
+	// arrives.
+	OnStderr func(string)
 }
 
 // ConnectToProcess connects to a running command by PID.
-// The handle keeps the stream's child context (and the opt.Timeout timer)
-// alive until Wait/Disconnect completes or the returned handle is otherwise
-// released; dropping the handle without either leaves them to the parent
-// context — call Wait or Disconnect to release them deterministically.
+// The handle reads the command's output from the moment it is returned: the
+// ConnectOpts callbacks are invoked as output arrives, without Wait. The
+// handle keeps the stream's child context (and the opt.Timeout timer) alive
+// until the command ends, its stream fails or Disconnect is called; dropping
+// the handle without either leaves them to the parent context — call
+// Disconnect to release them deterministically.
 func (c *Commands) ConnectToProcess(ctx context.Context, pid uint32, opts ...ConnectOpts) (*CommandHandle, error) {
 	opt := ConnectOpts{}
 	if len(opts) > 0 {
 		opt = opts[0]
 	}
 	req := connect.NewRequest(&process.ConnectRequest{
-		Process: &process.ProcessSelector{
-			Selector: &process.ProcessSelector_Pid{Pid: pid},
-		},
+		Process: pidSelector(pid),
 	})
 	c.setHeaders(req)
 
 	// The subscription runs on the streaming client (no overall HTTP
 	// timeout) like Start: the process being watched may outlive any fixed
 	// deadline. Opening the stream is still bounded by the request timeout
-	// via the watchdog below — per call via ConnectOpts.RequestTimeout,
-	// falling back to the client-level value (the official E2B connect
-	// request_timeout role).
-	streamCtx, cancelStream := context.WithCancel(ctx)
-	if opt.Timeout > 0 {
-		// ConnectOpts.Timeout bounds the whole connect stream, chained like
-		// RunOpts.Timeout on the Start path so releaseStream releases both.
-		var cancelDeadline context.CancelFunc
-		streamCtx, cancelDeadline = context.WithTimeout(streamCtx, opt.Timeout)
-		baseCancel := cancelStream
-		cancelStream = func() { cancelDeadline(); baseCancel() }
-	}
-	requestTimeout := opt.RequestTimeout
-	if requestTimeout <= 0 {
-		requestTimeout = c.resolvedRequestTimeout()
-	}
-	watchdog := time.AfterFunc(requestTimeout, cancelStream)
-	// Same Timer.Stop fired-detection as the Start path; the timeout
-	// message names the source that actually armed the watchdog: the
-	// per-call option, or the client-level fallback.
-	watchdogTimedOut := func() error {
-		if !watchdog.Stop() {
-			source := "client-level request timeout"
-			if opt.RequestTimeout > 0 {
-				source = "ConnectOpts.RequestTimeout"
-			}
-			return fmt.Errorf("timed out after %s waiting for the connect event (%s; the process may still be running in the sandbox)", requestTimeout, source)
+	// via the watchdog inside openEventStream — per call via
+	// ConnectOpts.RequestTimeout, falling back to the client-level value
+	// (the official E2B connect request_timeout role).
+	requestTimeout, requestTimeoutSource := c.requestTimeoutFor(opt.RequestTimeout, "ConnectOpts.RequestTimeout")
+	overall := &overallTimeout{limit: opt.Timeout, source: "ConnectOpts.Timeout"}
+	var (
+		stream     *connect.ServerStreamForClient[process.ConnectResponse]
+		startEvent *process.ConnectResponse
+	)
+	cancelStream, err := c.openEventStream(ctx, overall, requestTimeout, requestTimeoutSource, "connect event", func(streamCtx context.Context) error {
+		s, err := c.resolvedStreamRPC().Connect(streamCtx, req)
+		if err != nil {
+			return fmt.Errorf("failed to connect to process: %w", err)
 		}
+		if !s.Receive() {
+			s.Close()
+			if err := s.Err(); err != nil {
+				return fmt.Errorf("failed to receive connect event: %w", err)
+			}
+			return fmt.Errorf("stream closed without connect event")
+		}
+		stream = s
+		startEvent = s.Msg()
 		return nil
-	}
-	overallTimedOut := func(err error) string {
-		// Same structural attribution as the Start path's overallTimedOut:
-		// the deadline child context surfaces as context.DeadlineExceeded
-		// from either the opening RPC or the first stream read, and the
-		// ctx.Err() == nil guard keeps a caller's own deadline from being
-		// misattributed to ConnectOpts.Timeout.
-		if opt.Timeout > 0 && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-			return fmt.Sprintf("timed out after %s (ConnectOpts.Timeout; the process may still be running in the sandbox)", opt.Timeout)
-		}
-		return ""
-	}
-
-	stream, err := c.resolvedStreamRPC().Connect(streamCtx, req)
+	})
 	if err != nil {
-		cancelStream()
-		if msg := watchdogTimedOut(); msg != nil {
-			return nil, msg
-		}
-		if msg := overallTimedOut(err); msg != "" {
-			return nil, errors.New(msg)
-		}
-		return nil, fmt.Errorf("failed to connect to process: %w", err)
+		return nil, err
 	}
 
-	if !stream.Receive() {
-		cancelStream()
-		stream.Close()
-		if msg := watchdogTimedOut(); msg != nil {
-			return nil, msg
-		}
-		if err := stream.Err(); err != nil {
-			if msg := overallTimedOut(err); msg != "" {
-				return nil, errors.New(msg)
-			}
-			return nil, fmt.Errorf("failed to receive connect event: %w", err)
-		}
-		return nil, fmt.Errorf("stream closed without connect event")
-	}
-	watchdog.Stop()
-
-	startEvent := stream.Msg()
 	if startEvent.GetEvent() == nil || startEvent.GetEvent().GetStart() == nil {
 		cancelStream()
 		stream.Close()
@@ -517,15 +560,23 @@ func (c *Commands) ConnectToProcess(ctx context.Context, pid uint32, opts ...Con
 	// the parent), so trace spans and context-carried credentials still
 	// reach the kill RPC; only the cancellation/deadline is shed, which is
 	// what lets the kill outlive a stream that was already cut.
-	return NewCommandHandleFromConnect(actualPid, stream, func() bool {
+	handleKill := func() bool {
 		killed, _ := c.Kill(context.WithoutCancel(ctx), actualPid)
 		return killed
-	}).withCancelStream(cancelStream).withTimeout(opt.Timeout), nil
+	}
+	return newConnectCommandHandle(actualPid, stream, handleKill, cancelStream, overall,
+		commandCallbacks{stdout: opt.OnStdout, stderr: opt.OnStderr}), nil
 }
 
 func (c *Commands) setHeaders(req interface{ Header() http.Header }) {
+	c.setStreamHeaders(req.Header())
+}
+
+// setStreamHeaders applies the configured headers to a stream's request
+// header, the header view client-streaming RPCs expose.
+func (c *Commands) setStreamHeaders(header http.Header) {
 	for k, v := range c.headers {
-		req.Header().Set(k, v)
+		header.Set(k, v)
 	}
 }
 

@@ -1,7 +1,9 @@
 package io.openkruise.agents.client.e2b;
 
 import io.openkruise.agents.client.e2b.api.SandboxesApi;
+import io.openkruise.agents.client.e2b.api.SnapshotsApi;
 import io.openkruise.agents.client.e2b.api.invoker.ApiException;
+import io.openkruise.agents.client.e2b.api.invoker.ApiResponse;
 import io.openkruise.agents.client.e2b.api.models.*;
 
 import java.util.ArrayList;
@@ -10,7 +12,7 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Manages sandbox lifecycle (control plane): create, connect, list, kill, pause, etc.
+ * Manages sandbox lifecycle (control plane): create, connect, list, kill, pause, snapshots, etc.
  */
 public class SandboxApi {
 
@@ -18,6 +20,7 @@ public class SandboxApi {
 
     private final ConnectionConfig config;
     private final SandboxesApi lowLevelApi;
+    private volatile SnapshotsApi snapshotsApi;
 
     public SandboxApi(ConnectionConfig config) {
         this.config = config;
@@ -156,6 +159,117 @@ public class SandboxApi {
             }
             throw e;
         }
+    }
+
+    /**
+     * Creates a snapshot of a running sandbox.
+     * The returned snapshot ID can be passed to {@link #create(String)} as the
+     * template, to create a sandbox from the snapshot.
+     *
+     * @param sandboxID ID of the sandbox to snapshot
+     * @param name optional name of the snapshot template. Kruise Agents accepts
+     *             it but does not use it: a snapshot is identified by its ID only
+     * @throws SandboxNotFoundException when the sandbox does not exist
+     */
+    public SnapshotInfo createSnapshot(String sandboxID, String name) throws ApiException {
+        // The request body is always sent: the management API rejects an empty body.
+        SandboxesSandboxIDSnapshotsPostRequest body = new SandboxesSandboxIDSnapshotsPostRequest();
+        if (name != null && !name.isEmpty()) {
+            body.setName(name);
+        }
+
+        ApiResponse<io.openkruise.agents.client.e2b.api.models.SnapshotInfo> response;
+        try {
+            response = lowLevelApi.sandboxesSandboxIDSnapshotsPostWithHttpInfo(sandboxID, body);
+        } catch (ApiException e) {
+            if (e.getCode() == 404) {
+                throw new SandboxNotFoundException(sandboxID, e);
+            }
+            throw e;
+        }
+        if (response.getData() == null) {
+            throw new ApiException("The management API returned no information about the snapshot of sandbox "
+                + sandboxID);
+        }
+        return SnapshotInfo.fromResponse(response.getData());
+    }
+
+    public SnapshotInfo createSnapshot(String sandboxID) throws ApiException {
+        return createSnapshot(sandboxID, null);
+    }
+
+    /**
+     * Lists the snapshots that were created from a sandbox, with pagination support.
+     *
+     * @param sandboxID ID of the sandbox the snapshots were created from
+     * @param nextToken cursor to start the list from, or null for the first page
+     * @param limit maximum number of items to return per page, or null for the server default
+     * @throws ApiException as the management API reports it. Kruise Agents answers
+     *         200 with an empty list for a sandbox that has no snapshots or does
+     *         not exist, so that case is not reported as
+     *         {@link SandboxNotFoundException}
+     */
+    public SnapshotListResult listSnapshots(String sandboxID, String nextToken, Integer limit)
+        throws ApiException {
+        ApiResponse<List<io.openkruise.agents.client.e2b.api.models.SnapshotInfo>> response =
+            snapshotsApi().snapshotsGetWithHttpInfo(sandboxID, limit, nextToken);
+
+        List<SnapshotInfo> snapshots = new ArrayList<>();
+        if (response.getData() != null) {
+            for (io.openkruise.agents.client.e2b.api.models.SnapshotInfo snapshot : response.getData()) {
+                snapshots.add(SnapshotInfo.fromResponse(snapshot));
+            }
+        }
+        return new SnapshotListResult(snapshots, firstHeader(response, "x-next-token"));
+    }
+
+    public SnapshotListResult listSnapshots(String sandboxID) throws ApiException {
+        return listSnapshots(sandboxID, null, null);
+    }
+
+    /**
+     * Deletes a snapshot.
+     * Like in the official E2B SDK, deleting is an operation of the sandbox API
+     * rather than of the sandbox.
+     *
+     * @return true if the snapshot was deleted, false if it was not found
+     */
+    public boolean deleteSnapshot(String snapshotID) throws ApiException {
+        return new TemplateApi(config).delete(snapshotID);
+    }
+
+    /**
+     * Updates the network configuration of a running sandbox: the current egress
+     * configuration is replaced atomically, and fields that are omitted are
+     * cleared on the server.
+     *
+     * @throws SandboxNotFoundException when the sandbox does not exist
+     */
+    public void updateNetwork(String sandboxID, SandboxNetworkUpdateConfig network) throws ApiException {
+        try {
+            lowLevelApi.sandboxesSandboxIDNetworkPutWithHttpInfo(sandboxID, network);
+        } catch (ApiException e) {
+            if (e.getCode() == 404) {
+                throw new SandboxNotFoundException(sandboxID, e);
+            }
+            throw e;
+        }
+    }
+
+    private SnapshotsApi snapshotsApi() {
+        if (snapshotsApi == null) {
+            synchronized (this) {
+                if (snapshotsApi == null) {
+                    snapshotsApi = new SnapshotsApi(config.getOrCreateApiClient());
+                }
+            }
+        }
+        return snapshotsApi;
+    }
+
+    private static String firstHeader(ApiResponse<?> response, String name) {
+        List<String> values = response.getHeaders().get(name);
+        return values != null && !values.isEmpty() && values.get(0) != null ? values.get(0) : "";
     }
 
     private SandboxInfo toSandboxInfo(SandboxesGet200ResponseInner sb) {

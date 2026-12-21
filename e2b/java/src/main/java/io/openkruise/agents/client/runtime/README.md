@@ -14,13 +14,15 @@ runtime/
 ├── K8sHelper.java                # Extract runtimeToken from Sandbox CR annotation
 ├── EnvdMethods.java              # envd service and method name constants
 ├── commands/                     # Command execution
-│   ├── Commands.java             # run / runBackground / kill / sendInput / list / connect
+│   ├── Commands.java             # run / runBackground / kill / sendInput / streamInput / list / connect
 │   ├── CommandHandle.java        # Background process handle: waitForCompletion / kill / disconnect
 │   ├── CommandResult.java        # Command result: stdout / stderr / exitCode
-│   └── CommandExitException.java # Thrown on non-zero exit codes (carries the result)
+│   ├── CommandExitException.java # Thrown on non-zero exit codes (carries the result)
+│   ├── CommandInputHandle.java   # Input stream handle: send / close (streamInput)
+│   └── Pty.java                  # Pseudo-terminal: create / connect / sendInput / resize / kill
 ├── filesystem/                   # Filesystem
-│   ├── Filesystem.java           # listDir / read / write / makeDir / remove / watchDir / move
-│   └── WatchHandle.java          # Directory watch handle: stop
+│   ├── Filesystem.java           # listDir / read / write / makeDir / remove / rename / watchDir
+│   └── WatchHandle.java          # Directory watch handle: stop / events
 ├── codeinterpreter/              # Code interpreter
 ├── utils/                        # Utilities
 │   ├── ConnectStreamReader.java  # Connect Protocol streaming response parser
@@ -103,6 +105,7 @@ Full example: [K8sDirectConnectExample.java](../examples/K8sDirectConnectExample
 | `commands`        | `Commands`        | Command execution module |
 | `files`           | `Filesystem`      | Filesystem module        |
 | `codeInterpreter` | `CodeInterpreter` | Code interpreter module  |
+| `pty`             | `Pty`             | Pseudo-terminal module   |
 
 ### Methods
 
@@ -191,11 +194,13 @@ executed through `<shell> -l -c <cmd>` (default shell `/bin/bash`, configurable 
 | `runBackground(String cmd, RunOptions options)` | **Background**: returns `CommandHandle`, caller decides when to wait |
 | `list()`                                        | List all running processes, returns `List<ProcessInfo>`              |
 | `kill(int pid)`                                 | Send SIGKILL to the given PID                                        |
-| `sendInput(int pid, String data)`               | Write data to stdin of the given process                             |
-| `sendSignal(int pid, Signal signal)`            | Send a signal to the given process                                   |
-| `closeStdin(int pid)`                           | Close stdin of the given process                                     |
+| `sendInput(int pid, String data)`               | Write data to stdin of the given process (one request per call)        |
+| `sendSignal(int pid, Signal signal)`            | Send a signal to the given process (`Signal.SIGNAL_SIGTERM`, ...); `false` if not found |
+| `closeStdin(int pid)`                           | Close stdin of the given process, signalling EOF. Requires envd support (see section 8) |
+| `streamInput(int pid)`                         | Open an ordered input stream to the process's stdin, returns `CommandInputHandle` |
+| `streamInput(int pid, StreamInputOpts options)` | Same, with a time limit on the stream                                 |
 | `connect(int pid)`                              | Reconnect to a running process, subscribe to its subsequent output   |
-| `connect(int pid, ConnectOptions options)`      | Reconnect with per-call options (the same two limits as Start)        |
+| `connect(int pid, ConnectOptions options)`      | Reconnect with per-call options (the same two limits as Start) and output callbacks |
 
 ### RunOptions
 
@@ -204,10 +209,12 @@ RunOptions opts = new RunOptions()
     .envs(Map.of("LANG", "C"))               // Environment variables
     .cwd("/tmp")                              // Working directory
     .user("nobody")                           // Run as this user (must exist in the image, must not contain ':'); applies to run/runBackground only; unset = default (root)
+    .stdin(true)                              // Allow writing to the process's stdin (sendInput, streamInput, closeStdin)
+    .tag("my-task")                           // Label of the command; reported back by list() as ProcessInfo.getTag(). Unset leaves it untagged
     .requestTimeoutMs(3000)                   // Time limit (ms) for waiting the command to start; disarmed once the command starts. 0 disables the wait (Go: no disable value). Unset = client default (60s)
     .timeoutMs(60000)                         // Whole-stream time limit (ms): connect handshake to end event. Zero or unset = no limit (the official E2B SDK defaults to 60s; set it explicitly if you want that limit). On timeout the stream fails; the process keeps running
-    .onStdout(line -> System.out.print(line)) // Streaming stdout callback
-    .onStderr(line -> System.err.print(line));// Streaming stderr callback
+    .onStdout(line -> System.out.print(line)) // Streaming stdout callback, invoked as each chunk arrives
+    .onStderr(line -> System.err.print(line));// Streaming stderr callback, invoked as each chunk arrives
 ```
 
 ### ConnectOptions
@@ -219,6 +226,8 @@ RunOptions opts = new RunOptions()
 ConnectOptions opts = new ConnectOptions()
     .requestTimeoutMs(3000)                   // Time limit (ms) for waiting for the connect start event; disarmed once it arrives. 0 disables the wait (Go: no disable value). Unset = client default (60s)
     .timeoutMs(60000)                         // Whole connect-stream time limit (ms). Zero or unset = no limit. On timeout the stream fails; the process keeps running
+    .onStdout(chunk -> System.out.print(chunk)) // stdout callback, invoked as each chunk arrives (output produced before the connect is not replayed)
+    .onStderr(chunk -> System.err.print(chunk));// stderr callback, invoked as each chunk arrives
 ```
 
 ### CommandResult
@@ -242,6 +251,14 @@ Returned by `runBackground()` / `connect()`, implements `AutoCloseable`:
 | `kill()`              | Kill the process; throws `IllegalStateException` when envd reports it is already gone (no signal sent, the completion claim is rolled back) |
 | `disconnect()`        | Stop reading output without killing the process; a blocked `waitForCompletion()` fails with an exception |
 | `close()`             | Close stream and underlying HTTP resources      |
+
+The handle reads the output stream on a background thread from the moment `runBackground()` / `connect()` return, like
+the official E2B SDK: the `RunOptions.onStdout` / `onStderr` and `ConnectOptions.onStdout` / `onStderr` callbacks
+are invoked as output arrives, without `waitForCompletion()` being called. `waitForCompletion()` only waits for the
+end and returns the accumulated result; it may be called more than once and returns the same result or throws the
+same exception each time. It fails — without a result — when the stream was cut before the end event: after
+`disconnect()`, on `timeoutMs`, or on a stream error; `isCompleted()` stays `false` in all of these cases. The
+callbacks run on the handle's read thread: do not block them for long.
 
 ### Examples
 
@@ -309,6 +326,102 @@ Command timeout vs sandbox lifetime — two different clocks:
 
 A complete runnable two-phase example (background start → immediate return → disconnect → reconnect from a new process → wait → read the result file → kill) is `SandboxBackgroundCommandExample` in the e2b module (`e2b/java/src/main/java/io/openkruise/agents/client/examples/`); run its reconnect phase with `-kill` to kill the reconnected process early via `CommandHandle.kill()` (reporting the -1 exit for the killed process) instead of waiting for natural completion.
 
+### Input Streams, Signals and Closing stdin
+
+`sendInput` sends one piece of input per request. For an interactive command, open one ordered input stream with
+`streamInput` and write to it through the returned `CommandInputHandle`, like the official
+`sandbox.commands.streamInput(pid)`:
+
+```java
+CommandHandle handle = client.commands.runBackground("cat", new Commands.RunOptions().stdin(true));
+int pid = (int) handle.getPid();
+
+// Optional: new Commands.StreamInputOpts().timeoutMs(120000)
+try (CommandInputHandle in = client.commands.streamInput(pid)) {
+    in.send("hello ".getBytes(StandardCharsets.UTF_8)); // only queues the input, in call order
+    in.send("world\n");                                  // String overload (UTF-8)
+} // close(): ends the stream and waits for the runtime to acknowledge it
+
+// Send a signal to a running process (the same "not found" result as kill: false)
+boolean sent = client.commands.sendSignal(pid, Signal.SIGNAL_SIGTERM);
+
+// Signal EOF to a process started with stdin(true). Requires envd support (see section 8).
+// The official SDK has this call on the command handle; here it sits next to sendInput,
+// which also addresses the process by PID.
+client.commands.closeStdin(pid);
+```
+
+| Method                              | Description                                                                                     |
+|-------------------------------------|-------------------------------------------------------------------------------------------------|
+| `send(byte[] data)` / `send(String data)` | Queue input, in call order. Throws `SandboxException` once the stream has failed, `IllegalStateException` once the handle is closed or its stream has ended |
+| `close()`                           | End the stream and wait for the runtime to acknowledge it; may be called more than once. Does **not** signal EOF |
+
+- **Ending the stream does not signal EOF to the process**: `cat` keeps running until `closeStdin` closes its
+  stdin, or until it is killed.
+- `StreamInputOpts.timeoutMs` bounds the whole input stream. Unset applies the default of 60s like the official
+  SDK, `0` means no limit, a negative value throws `IllegalArgumentException`. While the stream is idle the client
+  sends keepalives.
+- Compared with the official Python SDK: its synchronous `send_input` takes a list of chunks in one call and has no
+  input stream object. This SDK follows the JS SDK here.
+- `RunOptions.stdin(true)` must be set for the process to read the input.
+- `RunOptions.tag("...")` labels the command; `list()` reports it back as `ProcessInfo.getTag()`.
+
+### PTY (Pseudo-Terminal)
+
+`client.pty` runs an interactive shell in a pseudo-terminal, like the official `sandbox.pty.create` /
+`sandbox.pty.connect`. A PTY has its own input methods and its own output callback: its output is one stream of
+bytes delivered to `onData` — it goes neither to the stdout callbacks nor to the `waitForCompletion()` result.
+
+```java
+CommandHandle handle = client.pty.create(new Pty.PtyCreateOptions()
+    .cols(80)
+    .rows(24)
+    .onData(data -> System.out.print(new String(data, StandardCharsets.UTF_8)))
+    .timeoutMs(2 * 60 * 1000L)); // unset = default 60s, 0 = no limit
+int pid = (int) handle.getPid();
+
+client.pty.sendInput(pid, "echo hello\n".getBytes(StandardCharsets.UTF_8));
+client.pty.resize(pid, 120, 40);
+
+// Input through one ordered stream, instead of one request per piece of input
+try (CommandInputHandle in = client.pty.streamInput(pid)) {
+    in.send("echo more\n");
+}
+
+handle.disconnect(); // the shell keeps running
+CommandHandle h2 = client.pty.connect(pid,
+    new Pty.PtyConnectOptions().onData(data -> System.out.print(new String(data, StandardCharsets.UTF_8))));
+h2.kill();
+```
+
+| Method                                                                  | Description                                                              |
+|-------------------------------------------------------------------------|--------------------------------------------------------------------------|
+| `create(PtyCreateOptions options)`                                      | Start an interactive login shell (`/bin/bash -i -l`) in a new PTY; returns the shell's `CommandHandle` |
+| `connect(int pid)` / `connect(int pid, PtyConnectOptions options)`      | Connect to a running PTY by PID (listed by `commands.list()`)           |
+| `sendInput(int pid, byte[] data)`                                       | Send input to the PTY (one request per call)                            |
+| `streamInput(int pid)` / `streamInput(int pid, StreamInputOpts options)` | Open an ordered input stream to the PTY (same `CommandInputHandle` as for stdin) |
+| `resize(int pid, int cols, int rows)`                                   | Resize the terminal                                                      |
+| `kill(int pid)`                                                         | Kill the PTY with SIGKILL; returns `false` if not found                 |
+
+```java
+Pty.PtyCreateOptions opts = new Pty.PtyCreateOptions()
+    .cols(80).rows(24)            // Size of the terminal
+    .onData(data -> { /* ... */ }) // Receives the PTY's output as it arrives; without it the output is dropped
+    .timeoutMs(120000)            // Limit on the output stream. Unset = default 60s (as the official SDK); 0 = no limit; negative throws IllegalArgumentException
+    .requestTimeoutMs(3000)       // Limit on the wait for the PTY to start; 0 disables the wait, unset = client default (60s)
+    .user("nobody")               // Run the shell as this user (same rules as RunOptions.user)
+    .envs(Map.of("LANG", "C"))    // Environment; TERM, LANG and LC_ALL default to xterm-256color and C.UTF-8
+    .cwd("/tmp");                 // Working directory; unset = the user's home directory
+
+Pty.PtyConnectOptions connectOpts = new Pty.PtyConnectOptions()
+    .onData(data -> { /* ... */ }) // Same callback as above
+    .timeoutMs(120000)            // Same semantics as PtyCreateOptions.timeoutMs
+    .requestTimeoutMs(3000);      // Same semantics as PtyCreateOptions.requestTimeoutMs
+```
+
+The returned `CommandHandle` is the handle of the shell process: `getPid()`, `waitForCompletion()` (until the shell
+exits), `isCompleted()`, `disconnect()` (stop receiving output, the shell keeps running) and `kill()`.
+
 ---
 
 ## 4. Filesystem (Filesystem)
@@ -325,14 +438,15 @@ read/write uses the HTTP `/files` endpoint.
 | `listDir(String path)`                 | List directory entries (depth=1)                |
 | `listDir(String path, int depth)`      | List directory entries (specified depth)        |
 | `makeDir(String path)`                 | Create directory recursively; `false` if exists |
-| `move(String oldPath, String newPath)` | Rename/move a file or directory                 |
+| `rename(String oldPath, String newPath)` | Rename/move a file or directory, returns `EntryInfo`; an empty `EntryInfo` when the server returns no information (`getType()` is then `null`), as in the official E2B Python SDK 2.68.0 |
+| `move(String oldPath, String newPath)` | **Deprecated** alias of `rename`; only reports whether the request succeeded (`boolean`) |
 
 **File Information**
 
 | Method                 | Description                                  |
 |------------------------|----------------------------------------------|
 | `exists(String path)`  | Check if path exists                         |
-| `getInfo(String path)` | Get file/directory info, returns `EntryInfo` |
+| `getInfo(String path)` | Get file/directory info, returns `EntryInfo`; an empty `EntryInfo` when the server returns no information (`getType()` is then `null`), as in the official E2B Python SDK 2.68.0 |
 
 **File Read / Write**
 
@@ -361,8 +475,9 @@ read/write uses the HTTP `/files` endpoint.
 
 | Method                                                                        | Description                         |
 |-------------------------------------------------------------------------------|-------------------------------------|
-| `watchDir(String path, Consumer<FilesystemEvent> onEvent)`                    | Watch directory change events       |
+| `watchDir(String path, Consumer<FilesystemEvent> onEvent)`                    | Watch directory change events (not recursive)  |
 | `watchDir(String path, boolean recursive, Consumer<FilesystemEvent> onEvent)` | Watch directory changes (recursive) |
+| `watchDir(String path, WatchOptions options)`                                 | Watch with options: time limits and an `onExit` callback |
 
 ### WatchHandle
 
@@ -371,13 +486,50 @@ read/write uses the HTTP `/files` endpoint.
 | `stop()`      | Stop watching and close underlying HTTP resources |
 | `isStopped()` | Whether the watch has been stopped                |
 
+### Directory Watching
+
+`watchDir` reports the changes of a directory to a callback, from a background thread, until the watch ends:
+
+```java
+CountDownLatch exited = new CountDownLatch(1);
+AtomicReference<SandboxException> exitError = new AtomicReference<>();
+WatchHandle watch = client.files.watchDir("/tmp/work", new Filesystem.WatchOptions()
+    .recursive(true)
+    .timeoutMs(30 * 1000L)      // unset = default 60s, 0 = no limit
+    .onEvent(event -> System.out.printf("%s %s%n", event.getType(), event.getName())) // e.g. "CREATE sub/b.txt"
+    .onExit(error -> { exitError.set(error); exited.countDown(); }));
+// ...
+watch.stop();              // onExit is called once, with null
+exited.await(15, TimeUnit.SECONDS); // exitError: the error that ended the watch (the timeout, a stream failure), or null after stop
+```
+
+| `WatchOptions`                           | Description                                                                                                      |
+|------------------------------------------|------------------------------------------------------------------------------------------------------------------|
+| `recursive(boolean)`                     | Also watch the subdirectories                                                                                   |
+| `timeoutMs(long)`                        | Limit on the whole watch. Unset = default 60s; `0` = no limit; a negative value throws `IllegalArgumentException` |
+| `requestTimeoutMs(long)`                 | Limit on the wait for the watch to start. `0` disables the wait; unset = client default (60s)                   |
+| `onEvent(Consumer<FilesystemEvent>)`     | Called for each event, as it arrives, on the watch's read thread                                                |
+| `onExit(Consumer<SandboxException>)`     | Called exactly once when the watch has ended: with the error that ended it, or `null` after `stop()`          |
+
+`WatchHandle.FilesystemEvent` carries `getName()` (the path of the changed entry, relative to the watched directory)
+and `getType()` (`WatchHandle.FilesystemEventType`: `CHMOD`, `CREATE`, `REMOVE`, `RENAME`, `WRITE`).
+
+- `watchDir` returns once the runtime has confirmed the watch; events are delivered afterwards. Event kinds this
+  SDK does not know are skipped.
+- The watch ends when `WatchHandle.stop()` is called (`onExit(null)`), when `timeoutMs` expires, or when the stream
+  fails. `stop()` may be called more than once.
+- `watchDir` takes neither `include_entry` nor `allow_network_mounts`.
+- Compared with the official Python SDK: its synchronous `watch_dir` returns a handle to pull events from with
+  `get_new_events` instead of taking a callback. This SDK follows the JS SDK here.
+
 ### Examples
 
 ```java
 // Directory operations
 client.files.makeDir("/tmp/work");
 List<EntryInfo> entries = client.files.listDir("/tmp");
-client.files.move("/tmp/old.txt", "/tmp/new.txt");
+EntryInfo renamed = client.files.rename("/tmp/old.txt", "/tmp/new.txt");
+System.out.println(renamed.getPath());
 client.files.remove("/tmp/work");
 
 // File read/write
@@ -402,6 +554,12 @@ try (BufferedReader reader = client.files.readTextStream("/tmp/large.log")) {
 WatchHandle wh = client.files.watchDir("/tmp", true, event ->
     System.out.printf("Event: %s %s%n", event.getType(), event.getName()));
 wh.stop();
+
+// Directory watch with a time limit
+WatchHandle wh2 = client.files.watchDir("/tmp", new Filesystem.WatchOptions()
+    .timeoutMs(30000)
+    .onEvent(event -> System.out.printf("Event: %s %s%n", event.getType(), event.getName())));
+wh2.stop();
 ```
 
 ---
@@ -560,3 +718,36 @@ try (RuntimeClient client = RuntimeClient.create(sandboxID, config)) {
 ```
 
 > `close()` only releases local HTTP resources; it does **not** terminate the remote sandbox.
+
+---
+
+## 8. Differences with the official E2B SDK
+
+The data-plane API follows the official E2B JS SDK; the official Python SDK it is compared with in this version is
+2.68.0. Where the two differ, or where a call behaves differently on Kruise Agents than on the E2B cloud:
+
+- **`closeStdin` requires envd support.** On Kruise Agents, availability depends on whether the envd running in
+  the target sandbox implements the `CloseStdin` RPC. If it does not, the call fails without signalling EOF.
+  Ending an input stream with `CommandInputHandle.close` does not signal EOF, regardless of RPC support.
+  The official E2B Python SDK 2.68.0 also refuses the call when the envd version reported by the management API
+  is below 0.5.2. This SDK does not check a version: the one the management API reports is fixed on Kruise Agents
+  (`0.2.10` for a sandbox, `0.1.1` for a template) and does not follow the envd actually running in the sandbox.
+- **`sendInput`, `closeStdin`, `streamInput` and `sendSignal` are methods of `Commands`** (of `Pty` for a PTY) that
+  take the PID; the official SDK keeps `sendStdin` / `closeStdin` on the command handle.
+- **Output callbacks are dispatched on a background thread.** `RunOptions.onStdout` / `onStderr` and
+  `ConnectOptions.onStdout` / `onStderr` are invoked as output arrives, from the moment the handle is returned,
+  without `waitForCompletion()` being called — as in the official SDK. They run on the handle's read thread: do not
+  block them for long, and do not call `waitForCompletion()` from inside a callback.
+- **Time limits of the new streams default to 60 seconds.** `PtyCreateOptions.timeoutMs`, `PtyConnectOptions.timeoutMs`,
+  `StreamInputOpts.timeoutMs` and `WatchOptions.timeoutMs` follow the official default: unset applies 60s, `0` means
+  no limit, a negative value throws `IllegalArgumentException` (the official SDKs take 0 for "no limit").
+  `RunOptions.timeoutMs` and `ConnectOptions.timeoutMs` keep their own rule: unset or zero means no limit.
+- **`Keepalive-Ping-Interval` is sent on the new streams only**: PTY create/connect, the input streams and the
+  directory watch. The existing `run`, `runBackground` and `connect` requests do not send it yet.
+- **`watchDir` takes neither `include_entry` nor `allow_network_mounts`**; the official SDK's two options are not
+  supported.
+- **Compared with the official Python SDK 2.68.0:** its synchronous `send_input` takes a list of chunks in one call
+  and has no input stream object, and its synchronous `watch_dir` returns a handle to pull events from with
+  `get_new_events` instead of taking a callback. This SDK follows the JS SDK in both cases. Its `rename` and
+  `get_info` return an empty file info instead of an error when the server returns none; `rename` and `getInfo`
+  do the same here.

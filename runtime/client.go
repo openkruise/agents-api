@@ -12,6 +12,8 @@ import (
 type Client struct {
 	// Commands provides command execution in the sandbox.
 	Commands *Commands
+	// Pty provides interactive PTY sessions in the sandbox.
+	Pty *Pty
 	// Files provides filesystem operations in the sandbox.
 	Files *Filesystem
 	// CodeInterpreter provides code execution in the sandbox via the
@@ -47,8 +49,11 @@ func NewWithConfig(sandboxID string, cfg *Config) *Client {
 	codeInterpreterURL := cfg.CodeInterpreterURL(sandboxID)
 	codeInterpreterHeaders := cfg.CodeInterpreterHeaders(sandboxID)
 
+	commands := NewCommandsWithStreaming(procRPC, procStreamRPC, headers, cfg.RequestTimeout)
+
 	return &Client{
-		Commands:        NewCommandsWithStreaming(procRPC, procStreamRPC, headers, cfg.RequestTimeout),
+		Commands:        commands,
+		Pty:             NewPty(commands),
 		Files:           NewFilesystem(fsRPC, httpClient, streamingClient, runtimeURL, headers),
 		CodeInterpreter: NewCodeInterpreter(httpClient, streamingClient, codeInterpreterURL, codeInterpreterHeaders),
 		sandboxID:       sandboxID,

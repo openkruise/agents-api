@@ -3,6 +3,7 @@ package io.openkruise.agents.client.runtime;
 import io.openkruise.agents.client.runtime.RuntimeConfig.Builder;
 import io.openkruise.agents.client.runtime.codeinterpreter.CodeInterpreter;
 import io.openkruise.agents.client.runtime.commands.Commands;
+import io.openkruise.agents.client.runtime.commands.Pty;
 import io.openkruise.agents.client.runtime.exceptions.K8sOperationException;
 import io.openkruise.agents.client.runtime.filesystem.Filesystem;
 import okhttp3.OkHttpClient;
@@ -15,6 +16,7 @@ import java.util.Objects;
  */
 public class RuntimeClient implements AutoCloseable {
     public final Commands commands;
+    public final Pty pty;
     public final Filesystem files;
     public final CodeInterpreter codeInterpreter;
 
@@ -29,6 +31,7 @@ public class RuntimeClient implements AutoCloseable {
         this.runtimeURL = config.getSandboxURL(sandboxID);
 
         this.commands = new Commands(sandboxID, config, httpClient, streamingClient);
+        this.pty = new Pty(this.commands);
         this.files = new Filesystem(sandboxID, config, httpClient, streamingClient);
         this.codeInterpreter = new CodeInterpreter(sandboxID, config);
     }

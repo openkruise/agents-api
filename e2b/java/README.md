@@ -16,12 +16,15 @@ operations) APIs.
 
 ## Overview
 
-| Class              | Description                                                                                        |
-|--------------------|----------------------------------------------------------------------------------------------------|
-| `ConnectionConfig` | Connection configuration with Builder pattern, supports environment variables, custom OkHttpClient |
-| `SandboxApi`       | Control plane: create, connect, list, kill, pause, setTimeout                                      |
-| `Sandbox`          | Data plane entry: commands, files, codeInterpreter                                                 |
-| `SandboxInfo`      | Immutable sandbox information returned by list/getInfo                                             |
+| Class                  | Description                                                                                        |
+|------------------------|----------------------------------------------------------------------------------------------------|
+| `ConnectionConfig`     | Connection configuration with Builder pattern, supports environment variables, custom OkHttpClient |
+| `SandboxApi`           | Control plane: create, connect, list, kill, pause, setTimeout, snapshots, network update           |
+| `TemplateApi`          | Control plane: list, get info and delete templates                                                 |
+| `Sandbox`              | Data plane entry: commands, files, codeInterpreter, pty                                             |
+| `SandboxInfo`          | Immutable sandbox information returned by list/getInfo                                             |
+| `SnapshotInfo`         | Snapshot information returned by createSnapshot/listSnapshots                                      |
+| `SnapshotListResult`   | One page of snapshots and the cursor of the next page, returned by listSnapshots                   |
 
 ## Quick Start
 
@@ -64,4 +67,4 @@ try (sandbox) {
 | `E2B_API_KEY` | API key for authentication                  |
 | `E2B_DOMAIN`  | E2B API domain (default: `your.domain.com`) |
 
-The volume examples read more variables: `E2B_TEMPLATE` and the `E2B_VOLUME_*` options are listed in the [Volume section](src/main/java/io/openkruise/agents/client/e2b/README.md#8-volume-management-volumeapi) of the package README, and `E2B_PROTOCOL`, `E2B_SCHEME` and `SSL_CERT_FILE` in the javadoc of the examples.
+The volume examples read more variables: `E2B_TEMPLATE` and the `E2B_VOLUME_*` options are listed in the [Volume section](src/main/java/io/openkruise/agents/client/e2b/README.md#9-volume-management-volumeapi) of the package README, and `E2B_PROTOCOL`, `E2B_SCHEME` and `SSL_CERT_FILE` in the javadoc of the examples.

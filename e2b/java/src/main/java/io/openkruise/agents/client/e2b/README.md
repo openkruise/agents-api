@@ -39,7 +39,8 @@ examples: [Lifecycle Management](../examples/SandboxApiManagerExample.java) | [C
 
 ## 1. Sandbox Lifecycle Management (SandboxApi)
 
-`SandboxApi` provides full lifecycle management for Sandboxes: create, connect, query, pause, resume, and kill.
+`SandboxApi` provides full lifecycle management for Sandboxes: create, connect, query, pause, resume, and kill, plus
+snapshots and the network update. `TemplateApi` lists, reads and deletes templates.
 
 ### Initialization
 
@@ -65,6 +66,12 @@ ConnectionConfig config=new ConnectionConfig.Builder().build();
 | `kill(String sandboxID)`                                                           | Kill sandbox; `true` on success, `false` if not found |
 | `pause(String sandboxID)`                                                          | Pause sandbox; 409 treated as already paused          |
 | `setTimeout(String sandboxID, int timeout)`                                        | Update timeout (seconds)                              |
+| `createSnapshot(String sandboxID)`                                                  | Create a snapshot of a sandbox; 404 → `SandboxNotFoundException` |
+| `createSnapshot(String sandboxID, String name)`                                     | Create a snapshot with a name                         |
+| `listSnapshots(String sandboxID)`                                                    | List the snapshots of a sandbox                        |
+| `listSnapshots(String sandboxID, String nextToken, Integer limit)`                   | Paged list of the snapshots; `nextToken` is the cursor of the next page |
+| `deleteSnapshot(String snapshotID)`                                                   | Delete a snapshot; `false` if it is not found         |
+| `updateNetwork(String sandboxID, SandboxNetworkUpdateConfig network)`                 | Replace the egress configuration; 404 → `SandboxNotFoundException` |
 
 ### Lifecycle Example
 
@@ -90,6 +97,20 @@ Sandbox sandbox=api.create("code-interpreter");
     api.pause(id);
     api.setTimeout(id,600);
 
+    // ---- Snapshot: the snapshot ID is passed to create() in place of a template ID ----
+    SnapshotInfo snapshot=api.createSnapshot(id,"my-snapshot");
+    SnapshotListResult page=api.listSnapshots(id);
+    Sandbox restored=api.create(snapshot.getSnapshotID());
+    api.deleteSnapshot(snapshot.getSnapshotID());
+
+    // ---- Network update ----
+    api.updateNetwork(id,new SandboxNetworkUpdateConfig().allowOut(Arrays.asList("10.0.0.0/8")));
+
+    // ---- Templates ----
+    TemplateApi templates=new TemplateApi(config);
+    List<TemplateInfo> templateList=templates.list();
+    TemplateDetail detail=templates.getInfo("code-interpreter");
+
     // ---- Kill ----
     api.kill(id);
 ```
@@ -104,10 +125,88 @@ Sandbox sandbox=api.create("code-interpreter");
 | `commands`           | Command execution module (`Commands`)          |
 | `files`              | Filesystem module (`Filesystem`)               |
 | `codeInterpreter`    | Code interpreter module (`CodeInterpreter`)    |
+| `pty`                | Pseudo-terminal module (`Pty`)                 |
 | `getSandboxURL()`    | Sandbox envd URL                               |
 | `getConfig()`        | Connection config                              |
 | `getRuntimeClient()` | Underlying `RuntimeClient`                     |
+| `createSnapshot(String name)` / `createSnapshot()` | Create a snapshot of this sandbox (`SnapshotInfo`) |
+| `listSnapshots()`    | List the snapshots of this sandbox (`SnapshotListResult`) |
+| `listSnapshots(String nextToken, Integer limit)` | One page of the snapshots of this sandbox; `nextToken` is the cursor of the next page, `limit` the page size (at most 100) |
 | `close()`            | Close connection (supports try-with-resources) |
+
+### Snapshots
+
+A snapshot is created from a running sandbox. Its ID is then passed to `SandboxApi.create` in place of a template ID
+to start a new sandbox from it — the counterpart of the official `sandbox.createSnapshot` / `SandboxApi.createSnapshot`.
+
+```java
+SnapshotInfo snapshot=api.createSnapshot(sandboxID,"my-snapshot");
+    String snapshotID=snapshot.getSnapshotID();
+
+    // List the snapshots of a sandbox. nextToken is the cursor of the next page, empty when there is none.
+    SnapshotListResult page=api.listSnapshots(sandboxID);
+    SnapshotListResult next=api.listSnapshots(sandboxID,page.getNextToken(),10);
+
+    // Start a new sandbox from the snapshot
+    Sandbox restored=api.create(snapshotID);
+
+    // Delete it. Like in the official SDK (SandboxApi.deleteSnapshot), deletion is a SandboxApi operation.
+    boolean deleted=api.deleteSnapshot(snapshotID);
+```
+
+`SnapshotInfo` carries `getSnapshotID()` and `getNames()`; `SnapshotListResult` carries `getSnapshots()`
+(`List<SnapshotInfo>`) and `getNextToken()`. On a `Sandbox`, `sandbox.createSnapshot(name)`,
+`sandbox.listSnapshots()` and `sandbox.listSnapshots(nextToken, limit)` are always scoped to that sandbox. The
+management API returns at most 100 snapshots per page; pass `getNextToken()` as `nextToken` to read the next page.
+
+- Only the name of the snapshot is accepted; the official `mode` option is not supported. Kruise Agents does not use
+  the name, though: a snapshot is identified by its ID only, and `getNames()` returns an empty list.
+- The `name` filter of the official `list_snapshots` is not supported: Kruise Agents does not filter snapshots by name.
+- On Kruise Agents, deleting a snapshot that does not exist also succeeds, so `deleteSnapshot` always returns
+  `true` there (the E2B cloud answers 404, which gives `false`).
+
+### Template API (TemplateApi)
+
+`TemplateApi` lists, reads and deletes templates. A snapshot is deleted through the same operation, which is what
+`SandboxApi.deleteSnapshot` uses.
+
+```java
+TemplateApi templates=new TemplateApi(config); // the same ConnectionConfig as the SandboxApi
+
+    List<TemplateInfo> list=templates.list();                   // every template of the team, in one call
+    TemplateDetail info=templates.getInfo("code-interpreter");  // one template with its builds
+    boolean deleted=templates.delete("my-template");            // false when it is not found
+```
+
+| Method                                              | Description                                                     |
+|-----------------------------------------------------|-----------------------------------------------------------------|
+| `list()`                                            | List the templates of the team. Not paginated                   |
+| `getInfo(String templateID)`                        | Get a template with its builds; 404 throws `ApiException`       |
+| `delete(String templateID)`                         | Delete a template or a snapshot; returns `false` if not found   |
+
+`TemplateInfo` carries the template's resources, build status and usage counters (`getTemplateID()`, `getBuildID()`,
+`getNames()`, `isPublic()`, `getBuildStatus()`, `getCpuCount()`, `getMemoryMB()`, `getDiskSizeMB()`,
+`getEnvdVersion()`, `getBuildCount()`, `getSpawnCount()`, `getCreatedAt()`, `getUpdatedAt()`,
+`getLastSpawnedAt()`); `TemplateDetail` carries `getTemplateID()`, `getNames()`, `isPublic()`, `getSpawnCount()`,
+the three timestamps and `getBuilds()` (`List<TemplateBuild>`).
+
+On Kruise Agents, deleting a template that does not exist also succeeds, so `delete` always returns `true` there.
+
+### Network Update
+
+`SandboxApi.updateNetwork` replaces the egress configuration of a running sandbox — the counterpart of the official
+`sandbox.updateNetwork` / `SandboxApi.updateNetwork`:
+
+```java
+api.updateNetwork(sandboxID,new SandboxNetworkUpdateConfig()
+    .allowOut(Arrays.asList("10.0.0.0/8"))); // the whole egress configuration is replaced
+```
+
+`SandboxNetworkUpdateConfig` (generated model, `io.openkruise.agents.client.e2b.api.models`) has `allowOut`,
+`denyOut`, `rules` and `allowInternetAccess`. Each call sends `rules`, so the layer-7 rules that are not repeated
+are removed. Kruise Agents answers 409 while the sandbox is still being created, 404 when it does not exist or is not
+in a state that allows the update, and 400 for an invalid configuration, each thrown as `ApiException`. On Kruise Agents,
+`allowInternetAccess` applies only to sandboxes created with the network-policy annotation (see section 8).
 
 ---
 
@@ -125,11 +224,13 @@ executed through `<shell> -l -c <cmd>` (default shell `/bin/bash`, configurable 
 | `runBackground(String cmd, RunOptions options)` | **Background**: returns `CommandHandle`, caller decides when to wait |
 | `list()`                                        | List all running processes, returns `List<ProcessInfo>`              |
 | `kill(int pid)`                                 | Send SIGKILL to the given PID                                        |
-| `sendInput(int pid, String data)`               | Write data to stdin of the given process                             |
-| `sendSignal(int pid, Signal signal)`            | Send a signal to the given process                                   |
-| `closeStdin(int pid)`                           | Close stdin of the given process                                     |
+| `sendInput(int pid, String data)`               | Write data to stdin of the given process (one request per call)        |
+| `sendSignal(int pid, Signal signal)`            | Send a signal to the given process (`Signal.SIGNAL_SIGTERM`, ...); `false` if not found |
+| `closeStdin(int pid)`                           | Close stdin of the given process, signalling EOF. Requires envd support (see section 8) |
+| `streamInput(int pid)`                         | Open an ordered input stream to the process's stdin, returns `CommandInputHandle` |
+| `streamInput(int pid, StreamInputOpts options)` | Same, with a time limit on the stream                                 |
 | `connect(int pid)`                              | Reconnect to a running process, subscribe to its subsequent output   |
-| `connect(int pid, ConnectOptions options)`      | Reconnect with per-call options (the same two limits as Start)        |
+| `connect(int pid, ConnectOptions options)`      | Reconnect with per-call options (the same two limits as Start) and output callbacks |
 
 ### RunOptions
 
@@ -138,10 +239,12 @@ RunOptions opts=new RunOptions()
     .envs(Map.of("LANG","C"))               // Environment variables
     .cwd("/tmp")                              // Working directory
     .user("nobody")                           // Run as this user (must exist in the image, must not contain ':'); applies to run/runBackground only; unset = default (root)
+    .stdin(true)                              // Allow writing to the process's stdin (sendInput, streamInput, closeStdin)
+    .tag("my-task")                           // Label of the command; reported back by list() as ProcessInfo.getTag(). Unset leaves it untagged
     .requestTimeoutMs(3000)                   // Time limit (ms) for waiting the command to start; disarmed once the command starts. 0 disables the wait (Go: no disable value). Unset = client default (60s)
     .timeoutMs(60000)                         // Whole-stream time limit (ms): connect handshake to end event. Zero or unset = no limit (the official E2B SDK defaults to 60s; set it explicitly if you want that limit). On timeout the stream fails; the process keeps running
-    .onStdout(line->System.out.print(line)) // Streaming stdout callback
-    .onStderr(line->System.err.print(line));// Streaming stderr callback
+    .onStdout(line->System.out.print(line)) // Streaming stdout callback, invoked as each chunk arrives
+    .onStderr(line->System.err.print(line));// Streaming stderr callback, invoked as each chunk arrives
 ```
 
 ### ConnectOptions
@@ -153,6 +256,8 @@ RunOptions opts=new RunOptions()
 ConnectOptions opts = new ConnectOptions()
     .requestTimeoutMs(3000)                   // Time limit (ms) for waiting for the connect start event; disarmed once it arrives. 0 disables the wait (Go: no disable value). Unset = client default (60s)
     .timeoutMs(60000)                         // Whole connect-stream time limit (ms). Zero or unset = no limit. On timeout the stream fails; the process keeps running
+    .onStdout(chunk->System.out.print(chunk)) // stdout callback, invoked as each chunk arrives (output produced before the connect is not replayed)
+    .onStderr(chunk->System.err.print(chunk));// stderr callback, invoked as each chunk arrives
 ```
 
 ### CommandResult
@@ -176,6 +281,14 @@ Returned by `runBackground()` / `connect()`, implements `AutoCloseable`:
 | `kill()`              | Kill the process; throws `IllegalStateException` when envd reports it is already gone (no signal sent, the completion claim is rolled back) |
 | `disconnect()`        | Stop reading output without killing the process; a blocked `waitForCompletion()` fails with an exception |
 | `close()`             | Close stream and underlying resources           |
+
+The handle reads the output stream on a background thread from the moment `runBackground()` / `connect()` return, like
+the official E2B SDK: the `RunOptions.onStdout` / `onStderr` and `ConnectOptions.onStdout` / `onStderr` callbacks
+are invoked as output arrives, without `waitForCompletion()` being called. `waitForCompletion()` only waits for the
+end and returns the accumulated result; it may be called more than once and returns the same result or throws the
+same exception each time. It fails — without a result — when the stream was cut before the end event: after
+`disconnect()`, on `timeoutMs`, or on a stream error; `isCompleted()` stays `false` in all of these cases. The
+callbacks run on the handle's read thread: do not block them for long.
 
 ### Examples
 
@@ -244,6 +357,103 @@ Command timeout vs sandbox lifetime — two different clocks:
 
 A complete runnable two-phase example (background start → immediate return → disconnect → reconnect from a new process → wait → read the result file → kill) is `SandboxBackgroundCommandExample` in this module's examples (`io.openkruise.agents.client.examples`); run its reconnect phase with `-kill` to kill the reconnected process early via `CommandHandle.kill()` (reporting the -1 exit for the killed process) instead of waiting for natural completion.
 
+### Input Streams, Signals and Closing stdin
+
+`sendInput` sends one piece of input per request. For an interactive command, open one ordered input stream with
+`streamInput` and write to it through the returned `CommandInputHandle`, like the official
+`sandbox.commands.streamInput(pid)`:
+
+```java
+CommandHandle handle=sandbox.commands.runBackground("cat",new Commands.RunOptions().stdin(true));
+    int pid=(int)handle.getPid();
+
+    // Optional: new Commands.StreamInputOpts().timeoutMs(120000)
+    try (CommandInputHandle in=sandbox.commands.streamInput(pid)) {
+    in.send("hello ".getBytes(StandardCharsets.UTF_8)); // only queues the input, in call order
+    in.send("world\n");                                  // String overload (UTF-8)
+    } // close(): ends the stream and waits for the runtime to acknowledge it
+
+    // Send a signal to a running process (the same "not found" result as kill: false)
+    boolean sent=sandbox.commands.sendSignal(pid,Signal.SIGNAL_SIGTERM);
+
+    // Signal EOF to a process started with stdin(true). Requires envd support (see section 8).
+    // The official SDK has this call on the command handle; here it sits next to sendInput,
+    // which also addresses the process by PID.
+    sandbox.commands.closeStdin(pid);
+```
+
+| Method                              | Description                                                                                     |
+|-------------------------------------|-------------------------------------------------------------------------------------------------|
+| `send(byte[] data)` / `send(String data)` | Queue input, in call order. Throws `SandboxException` once the stream has failed, `IllegalStateException` once the handle is closed or its stream has ended |
+| `close()`                           | End the stream and wait for the runtime to acknowledge it; may be called more than once. Does **not** signal EOF |
+
+- **Ending the stream does not signal EOF to the process**: `cat` keeps running until `closeStdin` closes its
+  stdin, or until it is killed.
+- `StreamInputOpts.timeoutMs` bounds the whole input stream. Unset applies the default of 60s like the official
+  SDK, `0` means no limit, a negative value throws `IllegalArgumentException`. While the stream is idle the client
+  sends keepalives.
+- Compared with the official Python SDK 2.68.0: its synchronous `send_input` takes a list of chunks in one call and has no
+  input stream object. This SDK follows the JS SDK here.
+- `RunOptions.stdin(true)` must be set for the process to read the input.
+- `RunOptions.tag("...")` labels the command; `list()` reports it back as `ProcessInfo.getTag()`.
+
+### PTY (Pseudo-Terminal)
+
+`sandbox.pty` (a `Pty`, also available as `RuntimeClient.pty`) runs an interactive shell in a pseudo-terminal, like
+the official `sandbox.pty.create` / `sandbox.pty.connect`. A PTY has its own input methods and its own output
+callback: its output is one stream of bytes delivered to `onData` — it goes neither to the stdout callbacks nor to
+the `waitForCompletion()` result.
+
+```java
+CommandHandle handle=sandbox.pty.create(new Pty.PtyCreateOptions()
+    .cols(80)
+    .rows(24)
+    .onData(data->System.out.print(new String(data,StandardCharsets.UTF_8)))
+    .timeoutMs(2*60*1000L)); // unset = default 60s, 0 = no limit
+    int pid=(int)handle.getPid();
+
+    sandbox.pty.sendInput(pid,"echo hello\n".getBytes(StandardCharsets.UTF_8));
+    sandbox.pty.resize(pid,120,40);
+
+    // Input through one ordered stream, instead of one request per piece of input
+    try (CommandInputHandle in=sandbox.pty.streamInput(pid)) {
+    in.send("echo more\n");
+    }
+
+    handle.disconnect(); // the shell keeps running
+    CommandHandle h2=sandbox.pty.connect(pid,
+    new Pty.PtyConnectOptions().onData(data->System.out.print(new String(data,StandardCharsets.UTF_8))));
+    h2.kill();
+```
+
+| Method                                                                  | Description                                                              |
+|-------------------------------------------------------------------------|--------------------------------------------------------------------------|
+| `create(PtyCreateOptions options)`                                      | Start an interactive login shell (`/bin/bash -i -l`) in a new PTY; returns the shell's `CommandHandle` |
+| `connect(int pid)` / `connect(int pid, PtyConnectOptions options)`      | Connect to a running PTY by PID (listed by `commands.list()`)           |
+| `sendInput(int pid, byte[] data)`                                       | Send input to the PTY (one request per call)                            |
+| `streamInput(int pid)` / `streamInput(int pid, StreamInputOpts options)` | Open an ordered input stream to the PTY (same `CommandInputHandle` as for stdin) |
+| `resize(int pid, int cols, int rows)`                                   | Resize the terminal                                                      |
+| `kill(int pid)`                                                         | Kill the PTY with SIGKILL; returns `false` if not found                 |
+
+```java
+Pty.PtyCreateOptions opts=new Pty.PtyCreateOptions()
+    .cols(80).rows(24)            // Size of the terminal
+    .onData(data->{/* ... */})    // Receives the PTY's output as it arrives; without it the output is dropped
+    .timeoutMs(120000)            // Limit on the output stream. Unset = default 60s (as the official SDK); 0 = no limit; negative throws IllegalArgumentException
+    .requestTimeoutMs(3000)      // Limit on the wait for the PTY to start; 0 disables the wait, unset = client default (60s)
+    .user("nobody")               // Run the shell as this user (same rules as RunOptions.user)
+    .envs(Map.of("LANG","C"))     // Environment; TERM, LANG and LC_ALL default to xterm-256color and C.UTF-8
+    .cwd("/tmp");                 // Working directory; unset = the user's home directory
+
+    Pty.PtyConnectOptions connectOpts=new Pty.PtyConnectOptions()
+    .onData(data->{/* ... */})    // Same callback as above
+    .timeoutMs(120000)            // Same semantics as PtyCreateOptions.timeoutMs
+    .requestTimeoutMs(3000);      // Same semantics as PtyCreateOptions.requestTimeoutMs
+```
+
+The returned `CommandHandle` is the handle of the shell process: `getPid()`, `waitForCompletion()` (until the shell
+exits), `isCompleted()`, `disconnect()` (stop receiving output, the shell keeps running) and `kill()`.
+
 ---
 
 ## 3. Filesystem (Filesystem)
@@ -260,14 +470,15 @@ read/write uses the HTTP `/files` endpoint.
 | `listDir(String path)`                 | List directory entries (depth=1)                |
 | `listDir(String path, int depth)`      | List directory entries (specified depth)        |
 | `makeDir(String path)`                 | Create directory recursively; `false` if exists |
-| `move(String oldPath, String newPath)` | Rename/move a file or directory                 |
+| `rename(String oldPath, String newPath)` | Rename/move a file or directory, returns `EntryInfo`; an empty `EntryInfo` when the server returns no information (`getType()` is then `null`), as in the official E2B Python SDK 2.68.0 |
+| `move(String oldPath, String newPath)` | **Deprecated** alias of `rename`; only reports whether the request succeeded (`boolean`) |
 
 **File Information**
 
 | Method                 | Description                                  |
 |------------------------|----------------------------------------------|
 | `exists(String path)`  | Check if path exists                         |
-| `getInfo(String path)` | Get file/directory info, returns `EntryInfo` |
+| `getInfo(String path)` | Get file/directory info, returns `EntryInfo`; an empty `EntryInfo` when the server returns no information (`getType()` is then `null`), as in the official E2B Python SDK 2.68.0 |
 
 **File Read / Write**
 
@@ -296,8 +507,9 @@ read/write uses the HTTP `/files` endpoint.
 
 | Method                                                                        | Description                         |
 |-------------------------------------------------------------------------------|-------------------------------------|
-| `watchDir(String path, Consumer<FilesystemEvent> onEvent)`                    | Watch directory change events       |
+| `watchDir(String path, Consumer<FilesystemEvent> onEvent)`                    | Watch directory change events (not recursive)  |
 | `watchDir(String path, boolean recursive, Consumer<FilesystemEvent> onEvent)` | Watch directory changes (recursive) |
+| `watchDir(String path, WatchOptions options)`                                 | Watch with options: time limits and an `onExit` callback |
 
 ### WatchHandle
 
@@ -306,13 +518,50 @@ read/write uses the HTTP `/files` endpoint.
 | `stop()`      | Stop watching and close underlying HTTP resources |
 | `isStopped()` | Whether the watch has been stopped                |
 
+### Directory Watching
+
+`watchDir` reports the changes of a directory to a callback, from a background thread, until the watch ends:
+
+```java
+CountDownLatch exited=new CountDownLatch(1);
+    AtomicReference<SandboxException> exitError=new AtomicReference<>();
+    WatchHandle watch=sandbox.files.watchDir("/tmp/work",new Filesystem.WatchOptions()
+    .recursive(true)
+    .timeoutMs(30*1000L)      // unset = default 60s, 0 = no limit
+    .onEvent(event->System.out.printf("%s %s%n",event.getType(),event.getName())) // e.g. "CREATE sub/b.txt"
+    .onExit(error->{exitError.set(error);exited.countDown();}));
+    // ...
+    watch.stop();              // onExit is called once, with null
+    exited.await(15,TimeUnit.SECONDS); // exitError: the error that ended the watch (the timeout, a stream failure), or null after stop
+```
+
+| `WatchOptions`                           | Description                                                                                                      |
+|------------------------------------------|------------------------------------------------------------------------------------------------------------------|
+| `recursive(boolean)`                     | Also watch the subdirectories                                                                                   |
+| `timeoutMs(long)`                        | Limit on the whole watch. Unset = default 60s; `0` = no limit; a negative value throws `IllegalArgumentException` |
+| `requestTimeoutMs(long)`                 | Limit on the wait for the watch to start. `0` disables the wait; unset = client default (60s)                   |
+| `onEvent(Consumer<FilesystemEvent>)`     | Called for each event, as it arrives, on the watch's read thread                                                |
+| `onExit(Consumer<SandboxException>)`     | Called exactly once when the watch has ended: with the error that ended it, or `null` after `stop()`          |
+
+`WatchHandle.FilesystemEvent` carries `getName()` (the path of the changed entry, relative to the watched directory)
+and `getType()` (`WatchHandle.FilesystemEventType`: `CHMOD`, `CREATE`, `REMOVE`, `RENAME`, `WRITE`).
+
+- `watchDir` returns once the runtime has confirmed the watch; events are delivered afterwards. Event kinds this
+  SDK does not know are skipped.
+- The watch ends when `WatchHandle.stop()` is called (`onExit(null)`), when `timeoutMs` expires, or when the stream
+  fails. `stop()` may be called more than once.
+- `watchDir` takes neither `include_entry` nor `allow_network_mounts`.
+- Compared with the official Python SDK: its synchronous `watch_dir` returns a handle to pull events from with
+  `get_new_events` instead of taking a callback. This SDK follows the JS SDK here.
+
 ### Examples
 
 ```java
 // Directory operations
 sandbox.files.makeDir("/tmp/work");
     List<EntryInfo> entries=sandbox.files.listDir("/tmp");
-    sandbox.files.move("/tmp/old.txt","/tmp/new.txt");
+    EntryInfo renamed=sandbox.files.rename("/tmp/old.txt","/tmp/new.txt");
+    System.out.println(renamed.getPath());
     sandbox.files.remove("/tmp/work");
 
     // File read/write
@@ -337,6 +586,12 @@ sandbox.files.makeDir("/tmp/work");
     WatchHandle wh=sandbox.files.watchDir("/tmp",true,event->
     System.out.printf("Event: %s %s%n",event.getType(),event.getName()));
     wh.stop();
+
+    // Directory watch with a time limit
+    WatchHandle wh2=sandbox.files.watchDir("/tmp",new Filesystem.WatchOptions()
+    .timeoutMs(30000)
+    .onEvent(event->System.out.printf("Event: %s %s%n",event.getType(),event.getName())));
+    wh2.stop();
 ```
 
 ---
@@ -527,11 +782,11 @@ Connection behavior is determined by two orthogonal dimensions: **Scheme** and *
 | `.protocol(Protocol)`           | Routing protocol, default `Protocol.NATIVE`                            |
 | `.apiURL(String)`               | **Highest priority**: directly overrides API base URL                  |
 | `.sandboxBaseURL(String)`       | **Highest priority**: directly overrides sandbox envd base URL         |
-| `.requestTimeoutMs(long)`       | Timeout for single requests (list/kill/sendInput); also limits how long Start/ConnectToProcess wait for a command to start. 0 disables; default 60000. `VolumeApi.create` adds the server-side PVC wait to a positive timeout, see [VolumeApi](#8-volume-management-volumeapi) |
+| `.requestTimeoutMs(long)`       | Timeout for single requests (list/kill/sendInput); also limits how long Start/ConnectToProcess wait for a command to start. 0 disables; default 60000. `VolumeApi.create` adds the server-side PVC wait to a positive timeout, see [VolumeApi](#9-volume-management-volumeapi) |
 | `.port(int)`                    | envd port, default 49983                                               |
 | `.codeInterpreterPort(int)`     | Code interpreter port, default 49999                                   |
 | `.debug(boolean)`               | Debug mode; kill/setTimeout skip actual calls                          |
-| `.headers(Map<String, String>)` | Custom request headers, sent with every request (sandbox and volume control plane, envd runtime). Per-call headers: see [VolumeApi](#8-volume-management-volumeapi) |
+| `.headers(Map<String, String>)` | Custom request headers, sent with every request (sandbox and volume control plane, envd runtime). Per-call headers: see [VolumeApi](#9-volume-management-volumeapi) |
 | `.addHeader(String, String)`    | Add a single custom header, sent with every request like `.headers(...)`                    |
 | `.httpClient(OkHttpClient)`     | Custom OkHttpClient for all HTTP requests (proxy, SSL, timeouts, etc.) |
 
@@ -606,7 +861,59 @@ See Runtime layer docs: [README](../runtime/README.md) | [Chinese Docs](../runti
 
 ---
 
-## 8. Volume Management (VolumeApi)
+## 8. Differences with the official E2B SDK on Kruise Agents
+
+The API follows the official E2B SDK; the reference taken for this version is the official E2B Python SDK 2.68.0.
+What Kruise Agents does not support behaves as follows there (against the E2B cloud the official behaviour applies):
+
+| Official SDK                                                    | On Kruise Agents                                                                                                    |
+|-----------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|
+| `secure` (`NewSandbox.secure`)                                   | Ignored: the field is used neither by Kruise Agents nor by the E2B API                                               |
+| `mcp` (`NewSandbox.mcp`)                                        | No effect                                                                                                            |
+| `network.allowPublicTraffic` (`SandboxNetworkConfig`)            | No effect                                                                                                            |
+| `network.maskRequestHost` (`SandboxNetworkConfig`)              | Rejected with 400 as soon as it is set                                                                               |
+| `egressProxy`                                                   | Rejected with 400 as soon as it is set. It cannot be set through this SDK: `SandboxNetworkConfig` has no such field |
+| `commands.closeStdin` (`Commands.closeStdin`)                    | Depends on the sandbox's envd — see below |
+| `sandbox.updateNetwork` (`allowInternetAccess`)                 | Applied only to sandboxes created with the network-policy annotation; ignored on sandboxes managed through the legacy TrafficPolicy backend. `allowOut`, `denyOut` and `rules` are applied in both cases |
+| Endpoints without a route on Kruise Agents (volume content operations) | 404                                                                                          |
+
+- **`Commands.closeStdin` requires envd support.** On Kruise Agents, availability depends on whether the envd running
+  in the target sandbox implements the `CloseStdin` RPC. If it does not, the call fails without signalling EOF.
+  Ending an input stream with `CommandInputHandle.close` does not signal EOF, regardless of RPC support.
+  The official E2B Python SDK 2.68.0 also refuses the call when the envd version reported by the management API
+  is below 0.5.2. This SDK does not check that version: Kruise Agents reports a fixed value there (`0.2.10` for
+  a sandbox, `0.1.1` for a template) that does not follow the envd actually running in the sandbox, so the check
+  would reject every sandbox.
+- **`sendInput`, `closeStdin` and `streamInput` are methods of `Commands`** (and of `Pty` for a PTY) that take the
+  PID; the official SDK keeps them on the command handle. The same goes for `sendSignal`.
+- **`connect` and `Pty.connect` check the PID the runtime returns.** They fail when it differs from the requested PID;
+  the Go SDK takes the PID returned by the runtime instead. The two differ only when the runtime attaches the stream
+  to another process than the requested one.
+- **The time limits of the new streams default to 60 seconds.** `PtyCreateOptions.timeoutMs`,
+  `PtyConnectOptions.timeoutMs`, `StreamInputOpts.timeoutMs` and `WatchOptions.timeoutMs` follow the official
+  default: unset applies 60s, `0` means no limit, a negative value throws `IllegalArgumentException` (the official
+  SDKs take 0 for "no limit"). `RunOptions.timeoutMs` and `ConnectOptions.timeoutMs` keep their own rule: unset or
+  zero means no limit.
+- **`requestTimeoutMs(0)` of the new streams disables the wait.** `PtyCreateOptions.requestTimeoutMs`,
+  `PtyConnectOptions.requestTimeoutMs` and `WatchOptions.requestTimeoutMs` follow the `RunOptions` rule: unset falls
+  back to the client-level request timeout, `0` disables the wait and a negative value throws
+  `IllegalArgumentException`. The Go SDK differs: there `RequestTimeout` has no value that disables the wait; zero and
+  a negative value fall back to the client-level request timeout.
+- **`Keepalive-Ping-Interval` is sent on the new streams only**: PTY create/connect, the input streams and the
+  directory watch. The existing `run`, `runBackground` and `connect` requests do not send it yet.
+- **`watchDir` takes neither `include_entry` nor `allow_network_mounts`.**
+- **Snapshots and templates.** `deleteSnapshot` and `TemplateApi.delete` always return `true` on Kruise Agents,
+  also when the snapshot or template does not exist. `TemplateApi.list` returns every template in one call, as
+  Kruise Agents does not paginate templates. `list` and `getInfo` read through `/templates`, where the official SDK
+  uses `/v2/templates`. Snapshot creation takes a name only, not the official `mode`. `listSnapshots` of a sandbox
+  that has no snapshots, or does not exist, returns an empty list: Kruise Agents answers 200 there, like the Go SDK.
+- **Template builds and `/v2/templates` are not wrapped by this SDK.** Kruise Agents master serves these routes
+  (template reserve and build, build status, file upload, the paginated `GET /v2/templates` and template aliases);
+  Kruise Agents versions without them answer 404. `TemplateApi` keeps reading `/templates`.
+
+---
+
+## 9. Volume Management (VolumeApi)
 
 `VolumeApi` manages volumes on the control plane: create, connect, get info, list and destroy. The volume content
 operations of the official E2B SDK (reading, writing and listing files) are not part of this client: the Agents server
