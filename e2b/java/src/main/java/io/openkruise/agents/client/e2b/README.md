@@ -777,12 +777,12 @@ Connection behavior is determined by two orthogonal dimensions: **Scheme** and *
 | `.protocol(Protocol)`           | Routing protocol, default `Protocol.NATIVE`                            |
 | `.apiURL(String)`               | **Highest priority**: directly overrides API base URL                  |
 | `.sandboxBaseURL(String)`       | **Highest priority**: directly overrides sandbox envd base URL         |
-| `.requestTimeoutMs(long)`       | Timeout for single requests (list/kill/sendInput); also limits how long Start/ConnectToProcess wait for a command to start. 0 disables; default 60000 |
+| `.requestTimeoutMs(long)`       | Timeout for single requests (list/kill/sendInput); also limits how long Start/ConnectToProcess wait for a command to start. 0 disables; default 60000. `VolumeApi.create` adds the server-side PVC wait to a positive timeout, see [VolumeApi](#9-volume-management-volumeapi) |
 | `.port(int)`                    | envd port, default 49983                                               |
 | `.codeInterpreterPort(int)`     | Code interpreter port, default 49999                                   |
 | `.debug(boolean)`               | Debug mode; kill/setTimeout skip actual calls                          |
-| `.headers(Map<String, String>)` | Custom request headers                                                 |
-| `.addHeader(String, String)`    | Add a single custom header                                             |
+| `.headers(Map<String, String>)` | Custom request headers, sent with every request (sandbox and volume control plane, envd runtime). Per-call headers: see [VolumeApi](#9-volume-management-volumeapi) |
+| `.addHeader(String, String)`    | Add a single custom header, sent with every request like `.headers(...)`                    |
 | `.httpClient(OkHttpClient)`     | Custom OkHttpClient for all HTTP requests (proxy, SSL, timeouts, etc.) |
 
 ### Priority
@@ -870,7 +870,7 @@ What Kruise Agents does not support behaves as follows there (against the E2B cl
 | `egressProxy`                                                   | Rejected with 400 as soon as it is set. It cannot be set through this SDK: `SandboxNetworkConfig` has no such field |
 | `commands.closeStdin` (`Commands.closeStdin`)                    | Depends on the sandbox's envd — see below |
 | `sandbox.updateNetwork` (`allowInternetAccess`)                 | The field is ignored; `allowOut`, `denyOut` and `rules` are applied                                                 |
-| Endpoints without a route on Kruise Agents (template builds, `/v2/templates`, volumes) | 404                                                                                          |
+| Endpoints without a route on Kruise Agents (template builds, `/v2/templates`, and volume content operations) | 404                                                                                          |
 
 - **`Commands.closeStdin` requires envd support.** On Kruise Agents, availability depends on whether the envd running
   in the target sandbox implements the `CloseStdin` RPC. If it does not, the call fails without signalling EOF.
@@ -894,3 +894,118 @@ What Kruise Agents does not support behaves as follows there (against the E2B cl
   Kruise Agents does not paginate templates. `list` and `getInfo` read through `/templates`, where the official SDK
   uses `/v2/templates`. Snapshot creation takes a name only, not the official `mode`. `listSnapshots` of a sandbox
   that does not exist throws `SandboxNotFoundException` on both sides.
+
+---
+
+## 9. Volume Management (VolumeApi)
+
+`VolumeApi` manages volumes on the control plane: create, connect, get info, list and destroy. The volume content
+operations of the official E2B SDK (reading, writing and listing files) are not part of this client: the Agents server
+does not serve the volume content API. Read and write a mounted volume from inside a sandbox instead.
+
+### Methods
+
+| Method                                      | Description                                                                                |
+|---------------------------------------------|--------------------------------------------------------------------------------------------|
+| `create(String name)`                       | Creates a volume without storage headers; the server fills the storage options from its defaults |
+| `create(String name, Map<String, String> headers)` | Creates a volume with per-call headers, such as the storage headers below              |
+| `connect(String volumeID)`                  | Returns a handle to an existing volume; throws `VolumeNotFoundException` when it does not exist |
+| `getInfo(String volumeID)`                  | Returns the description and auth token of a volume (`VolumeAndToken`)                       |
+| `list()`                                    | Lists all volumes; an empty response yields an empty list                                  |
+| `destroy(String volumeID)`                  | Deletes a volume; returns `false` when it does not exist                                   |
+
+Volumes are looked up by ID only (`Volume.getVolumeID()`), not by name.
+
+### Example
+
+```java
+ConnectionConfig config = new ConnectionConfig.Builder()
+    .apiKey(System.getenv("E2B_API_KEY"))
+    .domain(System.getenv("E2B_DOMAIN"))
+    .build();
+
+VolumeApi volumeApi = new VolumeApi(config);
+SandboxApi sandboxApi = new SandboxApi(config);
+
+// Storage options of the Agents server, passed as raw headers (all optional)
+Map<String, String> headers = new HashMap<>();
+headers.put("x-e2b-kruise-volume-storage-class", "nas");
+headers.put("x-e2b-kruise-volume-access-mode", "ReadWriteMany");
+headers.put("x-e2b-kruise-volume-size", "10Gi");
+headers.put("x-e2b-kruise-volume-wait-success-seconds", "30");
+// A name unique to this run: the server returns an existing volume of the
+// same name, which the destroy at the end would then delete
+Volume volume = volumeApi.create("my-volume-" + UUID.randomUUID(), headers);
+
+try {
+    for (VolumeInfo item : volumeApi.list()) {
+        System.out.println(item.getVolumeID() + " " + item.getName());
+    }
+    Volume reconnected = volumeApi.connect(volume.getVolumeID());
+
+    // Mount it into a sandbox
+    NewSandbox body = new NewSandbox().templateID("my-template");
+    body.addVolumeMountsItem(new SandboxVolumeMount().name(volume.getName()).path("/mnt/my-data"));
+    Sandbox sandbox = sandboxApi.create(body);
+    try {
+        // Read and write the volume through the sandbox
+        sandbox.commands.run("ls -la /mnt/my-data");
+    } finally {
+        // The sandbox is killed and its local handle closed before the volume is destroyed
+        sandboxApi.kill(sandbox.getSandboxID());
+        sandbox.close();
+    }
+} finally {
+    volumeApi.destroy(volume.getVolumeID());
+}
+```
+
+Mounting needs a CSI-enabled template; the official default template name (`code-interpreter`) may not exist on a
+given Agents cluster, so pick one from `GET /templates`.
+
+Full examples, the counterparts of the Go `examples/volume-example` and `examples/volume-subpath-example`:
+[SandboxVolumeExample.java](../examples/SandboxVolumeExample.java) (list → error mapping → create → mount two volumes into one
+sandbox and check their isolation → reconnect by ID → destroy) and
+[SandboxVolumeSubPathExample.java](../examples/SandboxVolumeSubPathExample.java) (the same volume mounted three times through
+different subPaths). When `E2B_TEMPLATE` is unset both pick a template whose ID contains `-csi-`, else the first one: a naming
+convention, not a check of CSI support, so set `E2B_TEMPLATE` to a template known to support CSI. Both read the storage headers from
+`E2B_VOLUME_STORAGE_CLASS`, `E2B_VOLUME_ACCESS_MODE`, `E2B_VOLUME_SIZE` and `E2B_VOLUME_WAIT_SUCCESS_SECONDS`; set
+`E2B_VOLUME_KEEP` to keep the created resources and `E2B_VOLUME_CHECK_AUTH` (volume example only) to also verify the 401
+mapping on a cluster with API key authentication enabled.
+
+### Storage Headers
+
+| Header                                           | Value                                                                                      |
+|--------------------------------------------------|--------------------------------------------------------------------------------------------|
+| `x-e2b-kruise-volume-storage-class`              | StorageClass to use; empty resolves the class Agents marks as default (not the Kubernetes default class) |
+| `x-e2b-kruise-volume-access-mode`                | `ReadWriteOnce`, `ReadOnlyMany`, `ReadWriteMany`, `ReadWriteOncePod`                        |
+| `x-e2b-kruise-volume-size`                       | PVC size as a Kubernetes quantity, e.g. `"10Gi"`                                          |
+| `x-e2b-kruise-volume-wait-success-seconds`       | How long to wait for the PVC to bind; 0, a negative or an empty value uses the server default of 60s. A positive `requestTimeoutMs` is extended by the wait the server applies (60s by default), so `create` does not give up before the server answers; that value is a share of the whole call's budget, not a limit on it. With `requestTimeoutMs(0)` `create` has no client timeout |
+
+The server fills an omitted size or access mode only from the StorageClass annotations
+`e2b.agents.kruise.io/default-volume-size` and `e2b.agents.kruise.io/default-volume-access-mode`; the access mode is
+required, so omitting it without the annotation fails with 400. Volumes need the Agents server started with
+`--e2b-enable-volume-api`, and only StorageClasses with the `Immediate` binding mode are supported (`WaitForFirstConsumer`
+is rejected).
+
+### Headers
+
+The per-call headers of `create` replace configured headers of the same name, compared case-insensitively, and are sent
+with that call only. A custom `httpClient` is used as it is, so its own timeouts and redirect policy apply to volume requests. The
+client the SDK builds does not follow redirects, since OkHttp would forward `X-API-Key` to the redirect target. A `requestTimeoutMs`
+beyond about 24.8 days (plus the PVC wait for `create`) exceeds the largest timeout OkHttp accepts and is capped at that value,
+so the budget stays finite.
+
+### Errors
+
+Every volume error extends `ApiException`, with the error mapping of the official Python SDK (`e2b` 2.68.0):
+
+| Exception                        | When                              |
+|----------------------------------|-----------------------------------|
+| `VolumeException`                | Any other non-2xx response; message `"<status>: <message|body>"`, `getStatusCode()` returns the status |
+| `VolumeNotFoundException`        | 404 on `connect` and `getInfo`, message `"Volume <id> not found"`; `destroy` returns `false` instead |
+| `VolumeAuthenticationException`  | 401                               |
+| `VolumeRateLimitException`       | 429                               |
+| `VolumeServiceBusyException`     | 503                               |
+
+The message of a `VolumeException` takes the body's `message` member when the JSON body carries one (whatever its value other than null) and the raw body otherwise, so an empty body gives `"<status>: "` (`e2b` 2.68.0 keeps that fallback body as bytes and renders a Python bytes literal such as `b'not json'`, which is not replicated). The 401, 429 and 503 messages are `"401: Unauthorized, please check your credentials."`, `"429: Rate limit exceeded, please try again later."` and `"503: Service temporarily unavailable, please retry."`, followed by `" - <message>"` only when the message is truthy.

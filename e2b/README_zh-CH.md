@@ -411,6 +411,12 @@ sb, err := e2b.Create(ctx, "code-interpreter",
 )
 ```
 
+### 通过凭证提供方挂载 volume（Agents）
+
+`CSIMountConfig.Attributes` 可以为单次挂载附加参数：服务端会用它覆盖本次挂载所用的 PV 连接参数（CSI `volumeAttributes`），只影响这一次挂载，PV 本身不变。不填时，挂载直接使用 PV 自带的连接参数和凭据。
+
+其中 `credentialProviderName` 用来指定一个凭证提供方（例如上游测试用例里的 `oss-rw`、`oss-bs-rw`、`rrsa-provider`）。开源版 Agents 不处理这个键，它由部署方注册的钩子解析；可用的 provider 及其参数以所用部署的说明为准。
+
 ### VolumeApi
 
 每个方法都支持按次传入 `ConnectionConfigOption` 覆盖配置（`opts ...ConnectionConfigOption`），对应官方的按次连接配置。
@@ -447,17 +453,17 @@ vol, err := volApi.Create(ctx, "my-volume", e2b.WithHeaders(map[string]string{
 
 ### 错误
 
-Volume 相关失败以类型化错误返回，与官方的错误层级一致：
+Volume 相关失败以类型化错误返回，错误映射与官方 Python SDK（`e2b` 2.68.0）一致：
 
-| HTTP          | 错误类型                                                  |
-|---------------|-------------------------------------------------------|
-| 401           | `*AuthenticationError`                                |
-| 429           | `*RateLimitError`                                     |
-| 503           | `*ServiceBusyError`                                   |
-| volume 不存在 | `*VolumeNotFoundError`（内嵌 `VolumeError`）          |
-| 其他          | `*VolumeError{StatusCode, Message}`                   |
+| HTTP               | 错误类型                                                  |
+|--------------------|-------------------------------------------------------|
+| 401                | `*AuthenticationError`                                |
+| 429                | `*RateLimitError`                                     |
+| 503                | `*ServiceBusyError`                                   |
+| volume 不存在      | `*VolumeNotFoundError`（内嵌 `VolumeError`）          |
+| 其他               | `*VolumeError{StatusCode, Message}`                   |
 
-消息取响应体的 `message` 字段，缺失时回退为状态文本（`VolumeError` 为 `"<status>: <message>"`）。可用 `e2b.AsVolumeError(err)` 取出内嵌的 `VolumeError`：
+`VolumeError` 的消息为 `"<status>: <message|body>"`：响应体是带 `message` 成员的 JSON 时取该成员（null 以外的任意值），否则取原始响应体，因此空响应体得到 `"<status>: "`（`e2b` 2.68.0 在这一分支把响应体按字节处理，会输出 `b'not json'` 这样的 Python 字节字面量，本 SDK 有意不复刻）。`VolumeNotFoundError` 的消息为 `"Volume <id> not found"`。401、429 和 503 的消息为 `"401: Unauthorized, please check your credentials."`、`"429: Rate limit exceeded, please try again later."` 和 `"503: Service temporarily unavailable, please retry."`，仅当 message 为真值时追加 `" - <message>"`。可用 `e2b.AsVolumeError(err)` 取出内嵌的 `VolumeError`：
 
 ```go
 if _, err := volApi.GetInfo(ctx, "missing"); err != nil {
@@ -776,7 +782,7 @@ io.Copy(os.Stdout, rc)
 | `egressProxy`                                                | 一旦设置，请求即返回 400。本 SDK 无法设置它：`api.SandboxNetworkConfig` 没有对应的字段                                          |
 | `commands.closeStdin`（`Commands.CloseStdin`）                | 取决于沙箱中运行的 envd，见下文 |
 | `sandbox.updateNetwork`（`UpdateNetwork` 的 `allow_internet_access`）     | 该字段被忽略；`allowOut`、`denyOut` 和 `rules` 正常生效 |
-| Kruise Agents 上没有路由的端点（模板构建、`/v2/templates`、卷）          | 404                                                                                                            |
+| Kruise Agents 上没有路由的端点（模板构建、`/v2/templates`、卷内容操作）          | 404                                                                                                            |
 
 - **`Commands.CloseStdin` 需要 envd 支持。** 在 Kruise Agents 上，能否调用取决于目标沙箱中运行的 envd 是否实现
   `CloseStdin` RPC。若未实现，调用会失败，不会向进程发送 EOF。无论是否支持该 RPC，使用

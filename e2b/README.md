@@ -420,6 +420,12 @@ sb, err := e2b.Create(ctx, "code-interpreter",
 )
 ```
 
+### Mounting a volume through a credential provider (Agents)
+
+`CSIMountConfig.Attributes` adds parameters to a single mount: the server applies them over the connection parameters of the PV for that mount (its CSI `volumeAttributes`), so only this mount is affected and the PV itself is left unchanged. Without it the mount uses the connection parameters and credentials the PV carries.
+
+`credentialProviderName` among them names a credential provider (for example `oss-rw`, `oss-bs-rw` and `rrsa-provider` in the tests of the upstream Agents repository). The open source build of Agents does not handle this key; it is resolved by hooks that a deployment registers, and which providers and parameters are available is defined by that deployment.
+
 ### VolumeApi
 
 Every method accepts per-call `ConnectionConfigOption` overrides (`opts ...ConnectionConfigOption`), the counterpart of the official per-call connection opts.
@@ -456,17 +462,17 @@ vol, err := volApi.Create(ctx, "my-volume", e2b.WithHeaders(map[string]string{
 
 ### Errors
 
-Volume failures are returned as typed errors, following the official error hierarchy:
+Volume failures are returned as typed errors, following the error mapping of the official Python SDK (`e2b` 2.68.0):
 
-| HTTP            | Error type                                       |
-|-----------------|--------------------------------------------------|
-| 401             | `*AuthenticationError`                           |
-| 429             | `*RateLimitError`                                |
-| 503             | `*ServiceBusyError`                              |
-| 404 on a volume | `*VolumeNotFoundError` (embeds `VolumeError`)     |
-| other           | `*VolumeError{StatusCode, Message}`              |
+| HTTP                 | Error type                                       |
+|----------------------|--------------------------------------------------|
+| 401                  | `*AuthenticationError`                           |
+| 429                  | `*RateLimitError`                                |
+| 503                  | `*ServiceBusyError`                              |
+| 404 on a volume      | `*VolumeNotFoundError` (embeds `VolumeError`)     |
+| other                | `*VolumeError{StatusCode, Message}`              |
 
-The message is the body's `message` field, falling back to the status text (`"<status>: <message>"` for `VolumeError`). Use `e2b.AsVolumeError(err)` to unwrap the embedded `VolumeError`:
+The message of a `VolumeError` is `"<status>: <message|body>"`: the body's `message` member when the JSON body carries one (whatever its value other than null), the raw body otherwise, so an empty body gives `"<status>: "` (`e2b` 2.68.0 keeps that fallback body as bytes and renders a Python bytes literal such as `b'not json'`, which is not replicated). `VolumeNotFoundError` reads `"Volume <id> not found"`. The 401, 429 and 503 messages are `"401: Unauthorized, please check your credentials."`, `"429: Rate limit exceeded, please try again later."` and `"503: Service temporarily unavailable, please retry."`, followed by `" - <message>"` only when the message is truthy. Use `e2b.AsVolumeError(err)` to unwrap the embedded `VolumeError`:
 
 ```go
 if _, err := volApi.GetInfo(ctx, "missing"); err != nil {
@@ -795,7 +801,7 @@ What Kruise Agents does not support behaves as follows there (against the E2B cl
 | `egressProxy`                                                   | Rejected with 400 as soon as it is set. It cannot be set through this SDK: `api.SandboxNetworkConfig` has no such field |
 | `commands.closeStdin` (`Commands.CloseStdin`)                   | Depends on the sandbox's envd — see below |
 | `sandbox.updateNetwork` (`UpdateNetwork`, `allow_internet_access`) | The field is ignored; `allowOut`, `denyOut` and `rules` are applied |
-| Endpoints without a route on Kruise Agents (template builds, `/v2/templates`, volumes) | 404                                                                                          |
+| Endpoints without a route on Kruise Agents (template builds, `/v2/templates`, and volume content operations) | 404                                                                                          |
 
 - **`Commands.CloseStdin` requires envd support.** On Kruise Agents, availability depends on whether the envd running
   in the target sandbox implements the `CloseStdin` RPC. If it does not, the call fails without signalling EOF.

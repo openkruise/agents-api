@@ -2,9 +2,9 @@ package e2b
 
 import "errors"
 
-// Error types mirroring the official E2B SDK's error hierarchy. Each carries
-// the message the official SDK composes for the same condition so callers
-// porting from JS can match on the same names.
+// Error types mirroring the error hierarchy of the official E2B SDK, with the
+// baseline being the official Python SDK `e2b` 2.68.0. Each carries the
+// message the official SDK composes for the same condition.
 
 // AuthenticationError is returned for HTTP 401 responses.
 type AuthenticationError struct {
