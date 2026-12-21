@@ -84,14 +84,13 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-// Code generation tools, executed with
-// `GOWORK=off go run -mod=readonly -modfile=tools.mod` (Makefile and
-// hack/generate_client.sh). This file mirrors the dependency versions of
-// go.mod: after upgrading go.mod dependencies, apply the same upgrades here
-// and run `go mod tidy -modfile=tools.mod` (make deps) to refresh tools.sum.
-// Keep the tool versions in sync with the openkruise/agents repository
-// (sigs.k8s.io/controller-tools and k8s.io/code-generator) so both repos
-// produce identical generated output.
+// hack/generate_client.sh runs the client generators with
+// `GOWORK=off go run -mod=readonly -modfile=tools.mod`.
+// Keep k8s.io/{api,apimachinery,client-go} aligned with go.mod and the
+// generator versions aligned with openkruise/agents. Other dependency
+// versions may differ because this file includes the tools' dependencies.
+// Use `make deps` after changing pins. controller-gen is pinned for upstream
+// parity but not run here: deep-copy code is synced from upstream.
 tool sigs.k8s.io/controller-tools/cmd/controller-gen
 
 tool k8s.io/code-generator/cmd/client-gen

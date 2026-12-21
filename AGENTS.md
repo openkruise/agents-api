@@ -65,13 +65,11 @@ agents-api/
   - `sigs.k8s.io/controller-runtime` v0.25.2
   - `connectrpc.com/connect` v1.19.2
   - `google.golang.org/protobuf` v1.36.12
-- **Code Generation Tools** (pinned as tool directives in `tools.mod`, run via
-  `GOWORK=off go run -mod=readonly -modfile=tools.mod`):
-  - `sigs.k8s.io/controller-tools/cmd/controller-gen` v0.23.0
-  - `k8s.io/code-generator/cmd/{client,lister,informer}-gen` v0.37.2
-
-  Tool versions are kept in sync with the `openkruise/agents` repository so
-  both repos produce identical generated output.
+- **Code Generation Tools** (pinned as tool directives in `tools.mod`):
+  - `k8s.io/code-generator/cmd/{client,lister,informer}-gen` v0.37.2, run via
+    `GOWORK=off go run -mod=readonly -modfile=tools.mod`.
+  - `sigs.k8s.io/controller-tools/cmd/controller-gen` v0.23.0, pinned to match
+    upstream but not run in this repository.
 
 ## Build Commands
 
@@ -106,12 +104,11 @@ make deps
 
 ### tools.mod Sync
 
-`tools.mod` mirrors `go.mod` (same module path, same dependency versions) and
-adds tool directives for the code generation tools. When upgrading go.mod
-dependencies, apply the same upgrades to `tools.mod` and run
-`go mod tidy -modfile=tools.mod` (`make deps` tidies both) so `tools.sum`
-stays in sync. Tool versions must also stay aligned with the
-`openkruise/agents` repository.
+Keep `k8s.io/api`, `k8s.io/apimachinery`, and `k8s.io/client-go` at the same
+versions in `go.mod` and `tools.mod`. Keep the generator versions aligned
+with `openkruise/agents`. Other dependency versions may differ because
+`tools.mod` includes the tools' dependencies. Run `make deps` explicitly after
+changing pins to tidy both module files; `make generate` does not run tidy.
 
 ## Important Rules
 

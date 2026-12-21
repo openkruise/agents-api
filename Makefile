@@ -2,17 +2,10 @@
 vet:
 	go vet ./...
 
-# Generate code
-generate: controller-gen
+# Generate the Go client using the tools pinned in tools.mod.
+.PHONY: generate
+generate:
 	@hack/generate_client.sh
-
-# controller-gen and the client generators are declared as tool directives
-# in tools.mod and run through the module toolchain (GOWORK=off
-# go run -mod=readonly -modfile=tools.mod, see hack/generate_client.sh)
-# instead of a go-install-tool download to ./bin.
-.PHONY: controller-gen
-controller-gen: ## Tidy tools.mod, which pins the code generation tools as tool directives.
-	go mod tidy -modfile=tools.mod
 
 # Update CRD YAML and Go type definitions from upstream openkruise/agents
 .PHONY: update-upstream
@@ -119,14 +112,10 @@ test-e2b-patch:
 
 # ==================== Module Dependencies ====================
 
-# tools.mod mirrors go.mod (same module path, same dependency versions) and
-# adds tool directives for the code generation tools: controller-gen
-# (sigs.k8s.io/controller-tools) and the client generators
-# (k8s.io/code-generator). Whenever dependencies are upgraded in go.mod,
-# apply the same upgrades to tools.mod and re-run tidy so both files and
-# tools.sum stay in sync; `make deps` tidies both module files. Keep the
-# tool versions in sync with the openkruise/agents repository so both
-# repos produce identical generated output.
+# Keep k8s.io/{api,apimachinery,client-go} aligned in go.mod and tools.mod,
+# and the generator versions aligned with openkruise/agents. Other dependency
+# versions may differ because tools.mod includes the tools' dependencies.
+# Run this target explicitly after changing pins; generation does not run tidy.
 .PHONY: deps
 deps:
 	go mod tidy
