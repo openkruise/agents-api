@@ -267,6 +267,46 @@ for (ProcessInfo p : procs) {
 }
 ```
 
+### 后台命令（Background Commands）
+
+`runBackground` 本身就等价于官方 E2B SDK 的 `commands.run(cmd, background=True)`：启动命令后立即返回携带 pid 的 `CommandHandle`，不等待结束。`run` 是同时等待的阻塞便捷版。`disconnect()` 与 `connect(pid)` 不是启动后台命令所必需：它们是官方 `CommandHandle.disconnect()` / `commands.connect(pid)` 在后续生命周期上的对应物（断开不杀进程、按 pid 重附着）。
+
+```java
+// 后台启动：envd 确认 start 事件（携带 pid）后 runBackground 立即返回；
+// 命令随后在沙箱内继续运行。
+// timeoutMs(0) 禁用命令超时（对应官方 timeout=0；本 SDK 未设置与 0 均为
+// 无限制，官方默认 60s）。
+CommandHandle handle = client.commands.runBackground(
+    "sleep 60; echo done > /tmp/result.txt", new RunOptions().timeoutMs(0));
+System.out.println("pid = " + handle.getPid());
+
+// Disconnect 丢弃输出订阅但不杀进程；本客户端进程随后即可退出。
+handle.disconnect();
+
+// 之后，绑定同一沙箱的【新】客户端进程：按 pid 重附着（pid 需自行持久化在
+// 进程之外）并等待结束。
+CommandHandle h2 = client.commands.connect(pid);
+CommandResult res = h2.waitForCompletion();
+```
+
+生命周期说明：
+
+- `disconnect()`、超时或连接中断都只切断输出流——进程继续在沙箱内运行；终止永远是显式操作（`CommandHandle.kill()` / `Commands.kill(pid)`）。
+- `waitForCompletion()` 返回时即释放输出流——正常完成与出错都会收口；`disconnect()` 只用于在命令结束前停止读取。
+- 非零退出码使 `run()` / `waitForCompletion()` 抛出 `CommandExitException`，携带退出码、stdout/stderr 与 end 事件的错误信息。
+- `kill()` 成功后再调用 `waitForCompletion()` 走快速路径，返回合成退出码 -1（envd 本身对 SIGKILL 也上报 -1）。
+- 流式 stdout/stderr 只投递给启动命令的那条连接；重连拿不到历史输出。应把命令输出重定向到文件，重连后用 `Filesystem.readText` 读回。
+- 要从新客户端进程重连，sandboxID 与 pid 必须持久化在进程之外（文件/DB）；否则命令无法再次附着。
+
+命令超时 vs 沙箱存活时间——两个不同的时钟：
+
+| 时钟 | 约束范围 | 到期后果 |
+|---|---|---|
+| `RunOptions.timeoutMs`（0 = 无限制） | 命令的输出流 | 流报错失败；进程继续在沙箱内运行 |
+| 沙箱存活时间（控制面，创建沙箱时设定） | 整个沙箱 | 沙箱被销毁，后台进程随之终止 |
+
+完整可运行的两阶段示例（后台启动 → 立即返回 → 断开 → 新进程重连 → 等待 → 读取结果文件 → kill）是 e2b 模块的 `SandboxBackgroundCommandExample`（`e2b/java/src/main/java/io/openkruise/agents/client/examples/`）；reconnect 阶段加 `-kill` 可用 `CommandHandle.kill()` 提前终止重连的进程（被杀进程上报 -1 退出码），而非等待其自然结束。
+
 ---
 
 ## 四、文件系统（Filesystem）
@@ -296,7 +336,7 @@ for (ProcessInfo p : procs) {
 | 方法                                                    | 说明                            |
 |-------------------------------------------------------|-------------------------------|
 | `read(String path)`                                   | 读取文件内容（`byte[]`）              |
-| `read(String path, String user)`                      | 读取文件内容（指定用户）                  |
+| `read(String path, String user)`                      | 读取文件内容（指定用户；缺省 → envd 默认用户） |
 | `readText(String path)`                               | 读取文件内容（`String`，UTF-8）        |
 | `readText(String path, String user)`                  | 读取文件内容（指定用户，UTF-8）            |
 | `readStream(String path)`                             | 流式读取文件（`InputStream`，需关闭）     |

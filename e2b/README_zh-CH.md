@@ -21,6 +21,8 @@ e2b/
 ├── api/                              #   OpenAPI 生成的 REST 客户端（sandbox 管理）
 ├── sandbox.go                        #   Sandbox 结构体：Create / Connect / Pause / Kill
 ├── sandbox_api.go                    #   底层 REST 客户端（SandboxApi）：List / GetInfo / Kill / ...
+├── volume.go                         #   VolumeApi（Create / Connect / List / Destroy）+ Volume 句柄
+├── errors.go                         #   类型化错误：AuthenticationError / RateLimitError / VolumeError / ...
 └── config.go                         #   ConnectionConfig：Protocol / Scheme / Domain / API URL
 ```
 
@@ -104,8 +106,9 @@ func main() {
 | `WithAPIURL(url string)`              | **最高优先级**：直接覆盖 API base URL，绕过 Protocol/Domain 拼装 |
 | `WithSandboxBaseURL(url string)`      | **最高优先级**：直接覆盖 sandbox envd base URL              |
 | `WithCodeInterpreterPort(port int)`   | 代码解释器端口，默认 `49999`                              |
-| `WithRequestTimeout(d time.Duration)` | 单次请求（list/kill/sendInput）的超时；同时限制 Start/ConnectToProcess 等待命令启动的时长。默认 60s。0 禁用单次请求超时，等待命令启动则仍回退 60s 默认值                                  |
+| `WithRequestTimeout(d time.Duration)` | 单次请求（list/kill/sendInput）的超时；同时限制 Start/ConnectToProcess 等待命令启动的时长。默认 60s。0 禁用单次请求超时，等待命令启动则仍回退 60s 默认值。`VolumeApi.Create` 只对正的超时追加服务端等待 PVC 的时间，该值是整次调用预算的一部分，不是上限；0 时 `Create` 同样不设超时 |
 | `WithHTTPClient(client *http.Client)` | 自定义 HTTP 客户端用于 API 请求                            |
+| `WithHeaders(headers map[string]string)` | 附加请求头，合并到已配置的请求头之上（请求头名不区分大小写）；只随 volume 控制面请求和 envd 运行时请求发送，不会随 sandbox 控制面请求（创建/杀死/列出 sandbox）发送。`VolumeApi.Create` 的 Agents 存储选项通过它传入 |
 
 #### 优先级
 
@@ -162,6 +165,7 @@ e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
 | `WithEnvVars(map)`           | 注入 sandbox 的环境变量              |
 | `WithAutoPause(bool)`        | 是否启用自动暂停                      |
 | `WithSecure(bool)`           | 启用安全模式                        |
+| `WithVolumeMounts([]api.SandboxVolumeMount)` | 将 volume 挂载到 sandbox，见 [Volume（VolumeApi / Volume）](#volumevolumeapi--volume) |
 
 ### Sandbox 实例方法
 
@@ -263,6 +267,125 @@ fmt.Printf("总计: %d 个 sandbox\n", len(allSandboxes))
 
 ---
 
+## Volume（VolumeApi / Volume）
+
+Volume 是可挂载到 sandbox 中的持久化文件系统。接口与 E2B 官方 SDK `Volume` 的控制面一致：`VolumeApi` 在控制面（`/volumes`）管理 volume 生命周期，`Volume` 实例是 volume 的句柄（ID、name、token）。官方 SDK 的 volume 内容操作不属于本包：Agents 服务端尚未提供 volume 内容 API（`/volumecontent`），请通过挂载了该 volume 的 sandbox 读写 volume 文件。
+
+完整示例：[examples/volume-example](../examples/volume-example)（创建 → 挂载到 sandbox 并验证 → 重新连接 → 销毁；加 `-keep` 可保留 volume 和 sandbox；`-storage-class`、`-access-mode`、`-size`、`-wait-success-seconds` 用于设置 `Create` 的存储请求头，不传则使用 Agents 标记的默认 StorageClass；`-check-auth` 额外验证 401 映射，适用于启用了 API Key 认证的集群）。同一个 volume 以不同 subPath 挂载多次：[examples/volume-subpath-example](../examples/volume-subpath-example)。
+
+```go
+volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(
+	e2b.WithAPIKey("xxx"),
+	e2b.WithDomain("example.com"),
+))
+
+// 创建 volume。Agents 存储选项以 x-e2b-kruise-volume-* 原始请求头的形式
+// 通过 WithHeaders 传入。不传 storage-class 请求头时，使用 Agents 标记的
+// 默认 StorageClass（而不是 Kubernetes 默认 StorageClass）。
+vol, err := volApi.Create(ctx, "my-vol", e2b.WithHeaders(map[string]string{
+	"x-e2b-kruise-volume-size":        "10Gi",
+	"x-e2b-kruise-volume-access-mode": "ReadWriteMany",
+}))
+if err != nil {
+	log.Fatal(err)
+}
+
+// 将其挂载到新 sandbox 的 /mnt/my-data
+sb, err := e2b.Create(ctx, "code-interpreter",
+	e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
+	e2b.WithVolumeMounts([]api.SandboxVolumeMount{{Name: vol.Name, Path: "/mnt/my-data"}}),
+)
+```
+
+### 同一个 volume 以 subPath 挂载多次（Agents）
+
+`SandboxVolumeMount` 与官方一致只有 name 和 path。在 Agents 上还可以把同一个 volume 挂到多个路径，每个路径暴露它的一个 `subPath`（或整个 volume）：通过 CSI 挂载元数据 `e2b.agents.kruise.io/csi-volume-config` 传入 `CSIMountConfig` 的 JSON 数组，`pvName` 填 volumeID。服务端会把每个 `subPath` 合并到 volume 的 CSI 路径上，因此这些挂载都是同一个 volume 的不同视图。若某个挂载路径同时出现在 `WithVolumeMounts` 中，以这里的配置为准。
+
+```go
+import agentsv1alpha1 "github.com/openkruise/agents-api/agents/v1alpha1"
+
+csiMounts := []agentsv1alpha1.CSIMountConfig{
+	{PvName: vol.VolumeID, MountPath: "/mnt/my-vol/whole"},
+	{PvName: vol.VolumeID, MountPath: "/mnt/my-vol/data", SubPath: "data"},
+}
+raw, _ := json.Marshal(csiMounts)
+metadata := map[string]string{agentsv1alpha1.AnnotationCSIVolumeConfig: string(raw)}
+
+sb, err := e2b.Create(ctx, "code-interpreter",
+	e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
+	e2b.WithMetadata(metadata),
+)
+```
+
+### VolumeApi
+
+每个方法都支持按次传入 `ConnectionConfigOption` 覆盖配置（`opts ...ConnectionConfigOption`），对应官方的按次连接配置。
+
+| 方法                                                   | 说明                                                                   |
+|------------------------------------------------------|----------------------------------------------------------------------|
+| `Create(ctx, name, opts...) (*Volume, error)`        | 创建 volume（官方：`Volume.create`）；下列 Agents 存储选项通过 `WithHeaders` 传入 |
+| `Connect(ctx, volumeID, opts...) (*Volume, error)`   | 按 ID 连接已存在的 volume，通过 `GET /volumes/{volumeID}` 解析（官方：`Volume.connect`）；404 返回 `*VolumeNotFoundError` |
+| `GetInfo(ctx, volumeID, opts...) (*VolumeAndToken, error)` | 返回 volume 信息和 token；404 返回 `*VolumeNotFoundError`（官方：`Volume.getInfo`）            |
+| `List(ctx, opts...) ([]VolumeInfo, error)`           | 列出全部 volume；响应体为 `null` 或空时返回空列表（官方：`Volume.list`）                                     |
+| `Destroy(ctx, volumeID, opts...) (bool, error)`      | 删除 volume；不存在时返回 `false, nil`（官方：`Volume.destroy`）                                |
+
+`Create` 的 Agents 存储选项以 `x-e2b-kruise-volume-*` 原始扩展请求头传入，通过 `WithHeaders`（对应官方的 `headers` 连接选项），不为每个请求头单独提供 option。未传的项只有在 StorageClass 带有 `e2b.agents.kruise.io/default-volume-size` / `e2b.agents.kruise.io/default-volume-access-mode` 注解时才会被填充；access mode 是必填的，既不传请求头又没有注解时 `Create` 返回 400，size 同理。不传 `x-e2b-kruise-volume-storage-class` 时选用的是 Agents 标记的默认 StorageClass，而不是 Kubernetes 默认 StorageClass：只配置了 Kubernetes 默认类的集群仍需显式传该请求头，否则 `Create` 返回 400。显式传入 0 或负数 size 会被拒绝，且仅支持 `Immediate` 绑定模式的 StorageClass（`WaitForFirstConsumer` 会被拒绝）：
+
+| 请求头                                             | 含义                                                        |
+|----------------------------------------------------|-------------------------------------------------------------|
+| `x-e2b-kruise-volume-storage-class`                | 使用的 StorageClass；留空则解析 Agents 标记的默认类（不是 Kubernetes 默认类） |
+| `x-e2b-kruise-volume-access-mode`                  | `ReadWriteOnce`、`ReadOnlyMany`、`ReadWriteMany`、`ReadWriteOncePod` |
+| `x-e2b-kruise-volume-size`                         | PVC 容量，Kubernetes quantity 格式，如 `"10Gi"`             |
+| `x-e2b-kruise-volume-wait-success-seconds`         | 等待 PVC 绑定的秒数；0、负数或空值使用服务端默认的 60 秒。正的 `WithRequestTimeout` 会加上服务端实际采用的等待时间（默认 60 秒），`Create` 不会在服务端返回前放弃；该值是整次调用预算的一部分，不是上限。`WithRequestTimeout(0)` 时 `Create` 不设客户端超时，只受 context 约束 |
+
+```go
+vol, err := volApi.Create(ctx, "my-volume", e2b.WithHeaders(map[string]string{
+	"x-e2b-kruise-volume-storage-class":        "standard",
+	"x-e2b-kruise-volume-access-mode":          "ReadWriteMany",
+	"x-e2b-kruise-volume-size":                 "10Gi",
+	"x-e2b-kruise-volume-wait-success-seconds": "30",
+}))
+```
+
+`WithHeaders` 将请求头合并到连接上已配置的请求头之上，仅对本次调用生效，可与其他按次选项组合使用；请求头名不区分大小写，按次传入的请求头会替换配置中同名但大小写不同的请求头。在 volume 控制面请求上，认证请求头最后设置，因此自定义请求头无法覆盖 `X-API-Key`。
+
+`Volume` 持有 `VolumeID`、`Name`、`Token`、`Domain`（`Token` 和 `Domain` 为官方 API 的保留字段，在 Agents 上为空），也可通过 `NewVolume(volumeID, name, token, domain string, config *ConnectionConfig)` 在本地构造——对应官方的 `new Volume(...)` 构造函数，不发起 API 调用。
+
+### 错误
+
+Volume 相关失败以类型化错误返回，与官方的错误层级一致：
+
+| HTTP          | 错误类型                                                  |
+|---------------|-------------------------------------------------------|
+| 401           | `*AuthenticationError`                                |
+| 429           | `*RateLimitError`                                     |
+| 503           | `*ServiceBusyError`                                   |
+| volume 不存在 | `*VolumeNotFoundError`（内嵌 `VolumeError`）          |
+| 其他          | `*VolumeError{StatusCode, Message}`                   |
+
+消息取响应体的 `message` 字段，缺失时回退为状态文本（`VolumeError` 为 `"<status>: <message>"`）。可用 `e2b.AsVolumeError(err)` 取出内嵌的 `VolumeError`：
+
+```go
+if _, err := volApi.GetInfo(ctx, "missing"); err != nil {
+    var notFound *e2b.VolumeNotFoundError
+    if errors.As(err, &notFound) {
+        // volume 不存在
+    }
+}
+if volErr, ok := e2b.AsVolumeError(err); ok {
+    // 任意 volume 错误（VolumeError / VolumeNotFoundError）
+    fmt.Println(volErr.StatusCode, volErr.Message)
+}
+```
+
+### 超时
+
+- 控制面请求（`Create`、`Connect`、`GetInfo`、`List`、`Destroy`）受请求超时约束（默认 60s），可通过按次传入的 `WithRequestTimeout` 覆盖。若通过 `WithHTTPClient` 传入了自定义 HTTP 客户端，则原样使用，由它自身的超时决定。
+
+> 平台说明（OpenKruise Agents）：仅当 controller 以 `--e2b-enable-volume-api` 启动时才提供 volume API；当前上游尚未提供 `/volumecontent` 路由、volume token 返回为空，sandbox 详情/列表也不会返回 `volumeMounts`。因此 SDK 只提供 volume 控制面；读写 volume 文件请通过挂载了该 volume 的 sandbox 进行。在 Agents 上，`Connect` 和 `GetInfo` 只能按 volumeID 解析（传 name 会得到 `VolumeNotFoundError`），官方控制面则两者都接受。将卷挂载进 sandbox 在当前上游可用，但需要 CSI 模板；官方默认模板名（`code-interpreter`）在具体集群上可能不存在，需从 `GET /templates` 中选取。
+
+---
+
 ## 命令执行（Commands）
 
 通过 `sb.Commands` 操作容器内进程。底层走 envd 的 `Process` gRPC 服务。
@@ -338,6 +461,50 @@ ErrorMessage   string
 }
 ```
 
+### 后台命令（Background Commands）
+
+`Commands.Start` 本身就等价于官方 E2B SDK 的 `commands.run(cmd, background=True)`：
+启动命令并立即返回句柄（携带 pid）、不等待结束。`Commands.Run` 才是"启动并等待"
+的阻塞便捷版 —— 等/不等待在方法层分流，与 Java 侧 `run` / `runBackground` 同构。
+`Disconnect` 与 `ConnectToProcess` 并非启动后台命令所需：它们对应官方的
+`CommandHandle.disconnect()` / `commands.connect(pid)`，服务于后续生命周期
+（断开不杀进程、按 pid 重连）。本 SDK 没有 `RunOpts.Background` 布尔字段。
+
+```go
+// 后台启动：Start 在 envd 确认 start 事件（携带 pid）后立即返回，
+// 命令随后在沙箱内继续运行。
+// Timeout: 0 禁用命令超时（对应官方 timeout=0；本实现未设置与 0 均为无限制，
+// 官方默认 60s）。
+h, _ := sb.Commands.Start(ctx, "sleep 60; echo done > /tmp/result.txt", runtime.RunOpts{Timeout: 0})
+fmt.Println("pid =", h.Pid())
+
+// 断开订阅但不杀进程；此时客户端进程可以直接退出。
+h.Disconnect()
+
+// 之后在新的客户端进程上：按 sandboxID 重新附着沙箱（paused 时自动恢复），
+// 再按 pid 订阅运行中的命令并等待结束。
+sb2, _ := e2b.Connect(ctx, sandboxID) // sandboxID 与 pid 需自行持久化到进程外
+h2, _ := sb2.Commands.ConnectToProcess(ctx, pid)
+res, _ := h2.Wait(nil, nil)
+```
+
+生命周期要点：
+
+- `Disconnect`、超时或连接中断只切断输出流 —— 进程继续在沙箱内运行；终止进程始终是显式操作（`CommandHandle.Kill` / `Commands.Kill`）。
+- `Wait` 返回时即释放输出流 —— 正常结束与出错都会关闭流并取消其子 context；只有想在命令结束前停止读取时才需要 `Disconnect`。
+- 非零退出码使 `Wait` 在返回结果的同时返回 `*CommandExitError`。
+- 流式 stdout/stderr 只投递给启动命令的那条连接，重连拿不到历史输出。需要历史输出请把命令输出重定向到文件，重连后用 `sb.Files.Read` 读回。
+- 要在新客户端进程重连，sandboxID 与 pid 必须持久化到进程外（文件/DB）；没有它们就无法再次附着该命令。
+
+命令超时 vs 沙箱存活时间 —— 两个不同的时钟：
+
+| 时钟 | 约束范围 | 到期后果 |
+|---|---|---|
+| `RunOpts.Timeout`（0 = 无限制） | 命令的输出流 | 流报错失败；进程继续在沙箱内运行 |
+| 沙箱存活时间（控制面，创建时经 `e2b.WithTimeout` 设定） | 整个沙箱 | 沙箱被销毁，后台进程随之终止 |
+
+完整可运行的两阶段示例（后台启动 → 断开 → 新进程重连 → 等待 → 读取结果文件 → kill）见 [examples/background-command](../examples/background-command)；reconnect 阶段加 `-kill` 可用 `CommandHandle.Kill` 提前终止重连的进程（被杀进程 envd 上报的 -1 退出码以 `*CommandExitError` 呈现），而非等待其自然结束。
+
 ### 示例
 
 ```go
@@ -370,7 +537,7 @@ h.Kill()
 | `MakeDir(ctx, path) (bool, error)`                                  | 递归创建目录；已存在返回 `false, nil`      |
 | `Rename(ctx, oldPath, newPath) (*EntryInfo, error)`                 | 重命名 / 移动                       |
 | `Remove(ctx, path) error`                                           | 删除文件或目录                        |
-| `Read(ctx, path, user...) ([]byte, error)`                          | 读取文件内容（二进制）；`user` 默认 `"node"` |
+| `Read(ctx, path, user...) ([]byte, error)`                          | 读取文件内容（二进制）；`user` 可选，缺省 → envd 默认用户 |
 | `ReadText(ctx, path, user...) (string, error)`                      | 读取文件内容（文本）                     |
 | `ReadStream(ctx, path, user...) (io.ReadCloser, error)`             | 流式读取文件；调用方需关闭            |
 | `Write(ctx, path, data []byte, user...) (*WriteInfo, error)`        | 写入文件内容（二进制）；自动创建父目录            |

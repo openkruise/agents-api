@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -255,8 +257,29 @@ func (c *Config) SandboxHeaders(sandboxID string) map[string]string {
 	headers["e2b-sandbox-id"] = sandboxID
 	headers["e2b-sandbox-port"] = fmt.Sprintf("%d", c.runtimePort())
 
-	for k, v := range c.Headers {
-		headers[k] = v
+	// Header names are case-insensitive but map keys are not: a custom
+	// "E2b-Sandbox-Port" would sit next to the "e2b-sandbox-port" written above
+	// and the gateway could route on either. A custom name is lower-cased and
+	// replaces every header above that differs in case only, so a custom
+	// "authorization" overrides the default Authorization as well; the port
+	// CodeInterpreterHeaders writes after this call is then the single value
+	// on code-interpreter requests. The custom names are applied in sorted
+	// order, so two spellings of one name in Headers (possible when the map
+	// is assigned directly) resolve the same way as on the volume control
+	// plane: the spelling that sorts last wins.
+	keys := make([]string, 0, len(c.Headers))
+	for k := range c.Headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		name := strings.ToLower(k)
+		for existing := range headers {
+			if strings.ToLower(existing) == name {
+				delete(headers, existing)
+			}
+		}
+		headers[name] = c.Headers[k]
 	}
 	return headers
 }

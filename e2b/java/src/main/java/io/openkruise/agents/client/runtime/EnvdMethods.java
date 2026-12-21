@@ -49,7 +49,4 @@ public final class EnvdMethods {
 
     /** HTTP route path for file content read/write */
     public static final String FILES_ROUTE = "/files";
-
-    /** Default username for file read/write */
-    public static final String DEFAULT_USERNAME = "root";
 }

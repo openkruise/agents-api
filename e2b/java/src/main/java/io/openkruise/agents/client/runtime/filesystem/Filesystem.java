@@ -231,19 +231,25 @@ public class Filesystem {
 
     /**
      * Reads file content and returns byte array.
+     * An optional user can be provided to run the operation as that user.
+     * When omitted, no username is sent and envd runs the operation as its
+     * configured default user (official E2B semantics).
      *
      * @param path file path
      * @return file content
      */
     public byte[] read(String path) {
-        return read(path, EnvdMethods.DEFAULT_USERNAME);
+        return read(path, null);
     }
 
     /**
      * Reads file content and returns byte array.
+     * An optional user can be provided to run the operation as that user.
+     * When omitted, no username is sent and envd runs the operation as its
+     * configured default user (official E2B semantics).
      *
      * @param path file path
-     * @param user username executing the operation
+     * @param user username executing the operation; null/empty omits it
      * @return file content
      */
     public byte[] read(String path, String user) {
@@ -274,6 +280,9 @@ public class Filesystem {
 
     /**
      * Reads file content and returns string (UTF-8).
+     * An optional user can be provided to run the operation as that user.
+     * When omitted, no username is sent and envd runs the operation as its
+     * configured default user (official E2B semantics).
      *
      * @param path file path
      * @return file content as string
@@ -284,9 +293,12 @@ public class Filesystem {
 
     /**
      * Reads file content and returns string (UTF-8).
+     * An optional user can be provided to run the operation as that user.
+     * When omitted, no username is sent and envd runs the operation as its
+     * configured default user (official E2B semantics).
      *
      * @param path file path
-     * @param user username executing the operation
+     * @param user username executing the operation; null/empty omits it
      * @return file content as string
      */
     public String readText(String path, String user) {
@@ -300,20 +312,26 @@ public class Filesystem {
      * Unlike {@link #read(String)} which loads the entire file into a {@code byte[]},
      * this method streams the HTTP response body, keeping memory usage constant
      * regardless of file size.
+     * An optional user can be provided to run the operation as that user.
+     * When omitted, no username is sent and envd runs the operation as its
+     * configured default user (official E2B semantics).
      *
      * @param path file path
      * @return InputStream of file content; must be closed by the caller
      */
     public InputStream readStream(String path) {
-        return readStream(path, EnvdMethods.DEFAULT_USERNAME);
+        return readStream(path, null);
     }
 
     /**
      * Opens a streaming InputStream to file content for memory-efficient reading of large files.
      * The returned InputStream must be closed by the caller after reading to release HTTP resources.
+     * An optional user can be provided to run the operation as that user.
+     * When omitted, no username is sent and envd runs the operation as its
+     * configured default user (official E2B semantics).
      *
      * @param path file path
-     * @param user username executing the operation
+     * @param user username executing the operation; null/empty omits it
      * @return InputStream of file content; must be closed by the caller
      */
     public InputStream readStream(String path, String user) {
@@ -366,20 +384,26 @@ public class Filesystem {
      * suitable for reading large text files line by line without loading the
      * entire content into memory.
      * The returned Reader must be closed by the caller after reading.
+     * An optional user can be provided to run the operation as that user.
+     * When omitted, no username is sent and envd runs the operation as its
+     * configured default user (official E2B semantics).
      *
      * @param path file path
      * @return BufferedReader of file content; must be closed by the caller
      */
     public BufferedReader readTextStream(String path) {
-        return readTextStream(path, EnvdMethods.DEFAULT_USERNAME);
+        return readTextStream(path, null);
     }
 
     /**
      * Opens a BufferedReader for streaming text content of a file (UTF-8).
      * The returned Reader must be closed by the caller after reading.
+     * An optional user can be provided to run the operation as that user.
+     * When omitted, no username is sent and envd runs the operation as its
+     * configured default user (official E2B semantics).
      *
      * @param path file path
-     * @param user username executing the operation
+     * @param user username executing the operation; null/empty omits it
      * @return BufferedReader of file content; must be closed by the caller
      */
     public BufferedReader readTextStream(String path, String user) {
@@ -390,21 +414,27 @@ public class Filesystem {
     /**
      * Writes file content. Creates the file if it doesn't exist, overwrites if it does.
      * Parent directories are created automatically if they don't exist.
+     * An optional user can be provided to run the operation as that user.
+     * When omitted, no username is sent and envd runs the operation as its
+     * configured default user (official E2B semantics).
      *
      * @param path file path
      * @param data file content
      * @return write result information
      */
     public WriteInfo write(String path, byte[] data) {
-        return write(path, data, EnvdMethods.DEFAULT_USERNAME);
+        return write(path, data, null);
     }
 
     /**
      * Writes file content. Creates the file if it doesn't exist, overwrites if it does.
+     * An optional user can be provided to run the operation as that user.
+     * When omitted, no username is sent and envd runs the operation as its
+     * configured default user (official E2B semantics).
      *
      * @param path file path
      * @param data file content
-     * @param user username executing the operation
+     * @param user username executing the operation; null/empty omits it
      * @return write result information
      */
     public WriteInfo write(String path, byte[] data, String user) {
@@ -414,13 +444,19 @@ public class Filesystem {
         if (data == null) {
             throw new IllegalArgumentException("Data cannot be null");
         }
-        if (user == null || user.isEmpty()) {
-            user = EnvdMethods.DEFAULT_USERNAME;
-        }
 
+        // Official E2B semantics: a username is sent only when explicitly
+        // provided; without one envd runs the operation as its configured
+        // default user. (The official SDKs also send "user" for envd < 0.4.0,
+        // which never had a default user; the envd versions supported here
+        // all do, so that legacy fallback is intentionally not implemented.)
         String baseUrl = config.getSandboxURL(sandboxID);
-        String fileUrl = String.format("%s%s?path=%s&username=%s", baseUrl, EnvdMethods.FILES_ROUTE,
-            urlEncode(path), urlEncode(user));
+        StringBuilder fileUrl = new StringBuilder(baseUrl)
+            .append(EnvdMethods.FILES_ROUTE)
+            .append("?path=").append(urlEncode(path));
+        if (user != null && !user.isEmpty()) {
+            fileUrl.append("&username=").append(urlEncode(user));
+        }
 
         // Build multipart/form-data request body
         okhttp3.MultipartBody requestBody = new okhttp3.MultipartBody.Builder()
@@ -430,7 +466,7 @@ public class Filesystem {
             .build();
 
         Request request = new Request.Builder()
-            .url(fileUrl)
+            .url(fileUrl.toString())
             .post(requestBody)
             .build();
         request = addSandboxHeaders(request);
@@ -465,6 +501,9 @@ public class Filesystem {
 
     /**
      * Writes text content to file (UTF-8).
+     * An optional user can be provided to run the operation as that user.
+     * When omitted, no username is sent and envd runs the operation as its
+     * configured default user (official E2B semantics).
      *
      * @param path    file path
      * @param content text content
@@ -479,7 +518,7 @@ public class Filesystem {
      *
      * @param path    file path
      * @param content text content
-     * @param user    username executing the operation
+     * @param user    username executing the operation; null/empty omits it
      * @return write result information
      */
     public WriteInfo writeText(String path, String content, String user) {
@@ -699,16 +738,21 @@ public class Filesystem {
         if (path == null || path.trim().isEmpty()) {
             throw new IllegalArgumentException("Path cannot be null or empty");
         }
-        if (user == null || user.isEmpty()) {
-            user = EnvdMethods.DEFAULT_USERNAME;
+
+        // Official E2B semantics: a username is sent only when explicitly
+        // provided; without one envd runs the operation as its configured
+        // default user (see the comment on the Write path for the legacy
+        // envd < 0.4.0 fallback that is intentionally not implemented).
+        String baseUrl = config.getSandboxURL(sandboxID);
+        StringBuilder fileUrl = new StringBuilder(baseUrl)
+            .append(EnvdMethods.FILES_ROUTE)
+            .append("?path=").append(urlEncode(path));
+        if (user != null && !user.isEmpty()) {
+            fileUrl.append("&username=").append(urlEncode(user));
         }
 
-        String baseUrl = config.getSandboxURL(sandboxID);
-        String fileUrl = String.format("%s%s?path=%s&username=%s", baseUrl, EnvdMethods.FILES_ROUTE,
-            urlEncode(path), urlEncode(user));
-
         Request request = new Request.Builder()
-            .url(fileUrl)
+            .url(fileUrl.toString())
             .get()
             .build();
         return addSandboxHeaders(request);

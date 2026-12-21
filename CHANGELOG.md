@@ -50,6 +50,56 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
 
 ### Added
 
+- Go: E2B Volume support in the `e2b` package (`e2b/volume.go`,
+  `e2b/errors.go`). The public shape follows the official E2B JS SDK;
+  where the OpenKruise Agents control plane differs, the SDK follows
+  Agents.
+  - `VolumeApi` — control plane: `Create`, `Connect`, `GetInfo`, `List`,
+    `Destroy`. Every method accepts per-call `ConnectionConfigOption`s.
+    `Connect` returns a `*Volume` and `GetInfo` the raw `*VolumeAndToken`;
+    both resolve the volume through `GET /volumes/{volumeID}`, like
+    `Destroy`, by its `volumeID` (not by name).
+  - `Volume`: the handle to a volume (`VolumeID`, `Name`, `Token`,
+    `Domain`), obtained from `VolumeApi.Create`/`Connect` or built locally
+    with `NewVolume`. The volume content operations of the official SDK
+    (reading, writing and listing files) are not part of this release: the
+    Agents server does not serve the volume content API (`/volumecontent`)
+    yet, so they will be added together with those routes.
+    `VolumeApi.List` returns `[]VolumeInfo` and yields an empty slice when
+    the response body is `null` or empty (any 2xx status).
+  - Errors: `VolumeError` (with `StatusCode` and `Message`) and
+    `VolumeNotFoundError`; 401/429/503 map to the new
+    `AuthenticationError`/`RateLimitError`/`ServiceBusyError`, which this
+    change introduces for the volume surface (the sandbox paths keep their
+    existing `fmt.Errorf` errors).
+  - Storage options for `Create` are passed as the raw Agents
+    `x-e2b-kruise-volume-*` headers through the new `WithHeaders`
+    connection option (the Go counterpart of the official `headers`
+    connection option: `x-e2b-kruise-volume-size`, `-storage-class`,
+    `-access-mode`, `-wait-success-seconds`); a header left out is omitted, and header names are compared case-insensitively, so a per-call header replaces a configured one with the same name in another spelling. The headers are sent on the volume control plane and on envd runtime requests, not on the sandbox control plane; on runtime requests the custom names are lower-cased and replace the default headers that differ from them in case only (such as `E2b-Sandbox-Port`, or `authorization` over `Authorization`), so none of them is sent twice. The server fills an omitted size or access
+    mode only from the StorageClass annotations
+    `e2b.agents.kruise.io/default-volume-size` and
+    `e2b.agents.kruise.io/default-volume-access-mode`; a positive request
+    timeout of `Create` is extended by the PVC wait the server applies (its
+    default of 60s when `x-e2b-kruise-volume-wait-success-seconds` is omitted,
+    empty or not positive, the header value otherwise), so the call outlives
+    the server-side wait and the caller still learns the volume ID to clean
+    it up. That timeout is a share of the whole call rather than a limit on
+    it, and a zero one keeps `Create` without a timeout as before. The access mode is
+    required: a `Create` without either the header or the annotation fails
+    with 400. Only `Immediate`-binding StorageClasses are supported.
+  - Two runnable examples: `examples/volume-example` (create → mount into
+    a sandbox → reconnect by ID → destroy) and
+    `examples/volume-subpath-example` (the same volume mounted three times
+    through different subPaths). Both pick a CSI-enabled template from
+    `GET /templates` when `E2B_TEMPLATE` is unset, since volume mounts
+    need one and the official default template name may not exist on a
+    given Agents cluster. Both take the storage options as optional flags
+    (`-storage-class`, `-access-mode`, `-size`, `-wait-success-seconds`);
+    without them the volume is created from the StorageClass Agents marks
+    as default (not the Kubernetes default StorageClass). `volume-example`
+    checks the 401 mapping only with `-check-auth`, since a cluster with API
+    key authentication disabled handles an invalid key as an anonymous user.
 - Java: the first behavior test suite for the command paths
   (`CommandsTest`, runtime/java and its embedded copy in e2b/java). An
   in-process mock envd speaking the same Connect Protocol wire format as
@@ -102,9 +152,81 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
     at all (zero or unset keeps it unlimited on both sides). On expiry
     the stream is cut with a clear error naming the
     option while the process keeps running in the sandbox.
+- Go: background command documentation and a complete two-phase example.
+  A "Background Commands" section in the four Go READMEs (runtime and e2b,
+  English and Chinese) documents `Commands.Start` as the equivalent of the
+  official E2B `commands.run(cmd, background=True)` (with `Run` as the
+  blocking convenience, and `Disconnect`/`ConnectToProcess` as the
+  lifecycle counterparts of the official `disconnect()`/`connect(pid)`),
+  the no-historical-output-on-reconnect
+  rule (redirect the command's output to a file and read it back via
+  `Files.Read`), sandboxID + pid persistence for cross-process reconnection,
+  and the command-timeout (`RunOpts.Timeout`, 0 = no limit) vs
+  sandbox-lifetime distinction. The new runnable example
+  `examples/background-command` covers background start → immediate return
+  → disconnect → reconnect from a new client process → wait → read the
+  result file → kill (with `-kill`, the reconnected process is killed early
+  via `CommandHandle.Kill`, surfacing envd's -1 exit for the killed process
+  as `*CommandExitError`). It runs against any environment via the E2B_*
+  variables (default template `code-interpreter`, private path-gateway
+  routing; SSL_CERT_FILE enables https against self-signed CAs):
+  `./background-command -phase start`, then `-phase reconnect` (or
+  `-phase reconnect -kill`) from a new process within the 600s sandbox
+  lifetime.
+  Documentation and example only — no SDK API or behavior change.
+- Java: background command documentation and a complete two-phase example.
+  A "Background Commands" section in the four Java READMEs (runtime package
+  and e2b, English and Chinese) documents `runBackground` as the
+  equivalent of the official E2B `commands.run(cmd, background=True)`
+  (with `run` as the blocking convenience, and `disconnect()`/`connect(pid)`
+  as the lifecycle counterparts of the official
+  `disconnect()`/`connect(pid)`), the no-historical-output-on-reconnect
+  rule (redirect the command's output to a file and read it back via
+  `Filesystem.readText`), sandboxID + pid persistence for cross-process
+  reconnection, and the command-timeout (`RunOptions.timeoutMs`, 0 = no
+  limit) vs sandbox-lifetime distinction. The new runnable example
+  `SandboxBackgroundCommandExample` (in the e2b module's examples) covers
+  the same lifecycle — background start → immediate return → disconnect →
+  reconnect from a new JVM process → wait → read the result file → kill
+  (with `-kill`, the reconnected process is killed early via
+  `CommandHandle.kill()`; a killed process reports exit code -1 — the SDK
+  synthesizes -1 on the kill path and envd itself reports -1 for a
+  SIGKILL). The result-file read also demonstrates the new files user
+  semantics: without `BG_READ_USER` no username is sent and envd's default
+  user runs the read. It runs against any environment via the same E2B_*
+  variables (default template `code-interpreter`, private path-gateway
+  routing; SSL_CERT_FILE enables https against self-signed CAs) with the
+  prebuilt jar: `java -cp "agents-client-e2b-0.6.0.jar:lib/*"
+  io.openkruise.agents.client.examples.SandboxBackgroundCommandExample
+  start`, then `reconnect` (or `reconnect -kill`) from a new JVM within
+  the 600s sandbox lifetime. Documentation and example only — no SDK API
+  or behavior change.
+
+### Changed
+
+- Go: `Filesystem` `Read`/`ReadText`/`ReadStream`/`Write`/`WriteText` no
+  longer send a hardcoded `username=node` when no user is passed. Aligned
+  with the official E2B SDKs: the `username` query parameter is sent only
+  when a user is explicitly provided, and envd runs the operation as its
+  configured default user otherwise. Fixes 401 `unknown user node` errors
+  on sandbox images without a `node` user. (The official fallback to
+  `user` for envd < 0.4.0 is not implemented — every envd version
+  supported here has a default user.)
+- Java: `Filesystem` `read`/`readText`/`readStream`/`readTextStream`/
+  `write`/`writeText` no longer default to a hardcoded `username=root`.
+  Aligned with the official E2B SDKs (and with the Go change above): the
+  `username` query parameter is sent only when a user is explicitly
+  provided, and envd runs the operation as its configured default user
+  otherwise. The now-unused `EnvdMethods.DEFAULT_USERNAME` constant is
+  removed. (The official fallback to `user` for envd < 0.4.0 is not
+  implemented — every envd version supported here has a default user.)
 
 ### Fixed
 
+- Go: `e2b.Create` no longer double-prefixes a failed sandbox creation.
+  `CreateSandbox` already wraps the error with `"failed to create sandbox: "`, so the former additional prefix produced the doubled
+  `"failed to create sandbox: failed to create sandbox: ..."` seen by
+  callers. Callers matching on the error string see a single prefix now.
 - Go: `Commands.Start` and `Commands.ConnectToProcess` now run on the
   streaming client (see `Commands.StreamRPC` in Added). Previously both
   used the single-request client, whose overall HTTP timeout cut any long-running

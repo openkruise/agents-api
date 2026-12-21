@@ -188,6 +188,53 @@ ErrorMessage   string
 }
 ```
 
+### Background Commands
+
+`Commands.Start` alone is the equivalent of the official E2B SDK's
+`commands.run(cmd, background=True)`: it starts the command and returns a
+handle (carrying the pid) without waiting for it. `Commands.Run` is the
+blocking convenience that also waits; the wait/no-wait choice is expressed in
+the method layer — the same shape as the Java SDK's `run` vs `runBackground`.
+`Disconnect` and `ConnectToProcess` are not needed to start a background
+command: they are the counterparts of the official `CommandHandle.disconnect()`
+/ `commands.connect(pid)` for the later lifecycle (detach without killing,
+re-attach by pid). There is no `RunOpts.Background` flag.
+
+```go
+// Background start: Start returns as soon as envd confirms the start event
+// (carrying the pid); the command keeps running in the sandbox afterwards.
+// Timeout: 0 disables the command timeout (the official timeout=0; unset and
+// zero are both unbounded here, while the official SDK defaults to 60s).
+h, _ := c.Commands.Start(ctx, "sleep 60; echo done > /tmp/result.txt", runtime.RunOpts{Timeout: 0})
+fmt.Println("pid =", h.Pid())
+
+// Disconnect drops the output subscription without killing the process;
+// this client process may exit now.
+h.Disconnect()
+
+// Later, from a NEW client process bound to the same sandbox: re-attach by
+// pid (persist the pid outside the process yourself) and wait for the end.
+h2, _ := c.Commands.ConnectToProcess(ctx, pid)
+res, _ := h2.Wait(nil, nil)
+```
+
+Lifecycle notes:
+
+- `Disconnect`, a timeout, or a dropped connection only cut the output stream — the process keeps running in the sandbox. Killing is always an explicit operation (`CommandHandle.Kill` / `Commands.Kill`).
+- `Wait` releases the output stream when it returns — on completion and on error alike; `Disconnect` is only needed to stop reading before the command ends.
+- A non-zero exit code makes `Wait` return `*CommandExitError` alongside the result.
+- Streaming stdout/stderr is delivered only to the connection that started the command; a reconnect receives no historical output. Redirect the command's output to a file and read it back with `Files.Read` after reconnecting.
+- To reconnect from a new client process, the sandboxID and pid must be persisted outside the process (file/DB); without them the command cannot be attached to again.
+
+Command timeout vs sandbox lifetime — two different clocks:
+
+| Clock | Bounds | On expiry |
+|---|---|---|
+| `RunOpts.Timeout` (0 = no limit) | the command's output stream | the stream fails; the process keeps running in the sandbox |
+| sandbox lifetime (control plane, set at sandbox creation) | the whole sandbox | the sandbox is destroyed and the background process dies with it |
+
+A complete runnable two-phase example (background start → disconnect → reconnect from a new process → wait → read the result file → kill) is in [examples/background-command](../examples/background-command); run its reconnect phase with `-kill` to kill the reconnected process early via `CommandHandle.Kill` (surfacing envd's -1 exit for the killed process as `*CommandExitError`) instead of waiting for natural completion.
+
 ### Examples
 
 ```go
@@ -221,7 +268,7 @@ the HTTP `/files` endpoint.
 | `MakeDir(ctx, path) (bool, error)`                                  | Recursively create directory; returns `false, nil` if exists |
 | `Rename(ctx, oldPath, newPath) (*EntryInfo, error)`                 | Rename / move                                                |
 | `Remove(ctx, path) error`                                           | Delete file or directory                                     |
-| `Read(ctx, path, user...) ([]byte, error)`                          | Read file content (binary); `user` defaults to `"node"`      |
+| `Read(ctx, path, user...) ([]byte, error)`                          | Read file content (binary); `user` optional, omitted → envd's default user      |
 | `ReadText(ctx, path, user...) (string, error)`                      | Read file content (text)                                     |
 | `ReadStream(ctx, path, user...) (io.ReadCloser, error)`             | Stream file content; caller must Close                      |
 | `Write(ctx, path, data []byte, user...) (*WriteInfo, error)`        | Write file content (binary); auto-creates parent dirs        |

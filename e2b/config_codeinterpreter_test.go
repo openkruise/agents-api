@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/openkruise/agents-api/runtime"
@@ -147,5 +148,30 @@ func TestGetSandboxURLRuntimePortFallback(t *testing.T) {
 	cfg := &ConnectionConfig{Domain: "example.com", Scheme: "https"}
 	if got, want := cfg.GetSandboxURL("sbx"), "https://49983-sbx.example.com"; got != want {
 		t.Errorf("GetSandboxURL() = %q, want %q", got, want)
+	}
+}
+
+// Custom authentication headers reach the runtime through the public e2b
+// config and must override the built-in ones deterministically: whatever the
+// case of their names, each is sent once with the custom value on every call.
+func TestEnvdHeadersCustomAuthOverrideBuiltIns(t *testing.T) {
+	cfg := NewConnectionConfig(WithAPIKey("real-key"), WithAccessToken("tok"),
+		WithHeaders(map[string]string{"X-API-Key": "custom-key", "Authorization": "Bearer custom"}))
+	for i := 0; i < 200; i++ {
+		headers := cfg.toEnvdConfig("sbx").SandboxHeaders("sbx")
+		for header, want := range map[string]string{"Authorization": "Bearer custom", "X-API-Key": "custom-key"} {
+			n := 0
+			for k, v := range headers {
+				if strings.EqualFold(k, header) {
+					n++
+					if v != want {
+						t.Fatalf("call %d: %s = %q, want %q", i, k, v, want)
+					}
+				}
+			}
+			if n != 1 {
+				t.Fatalf("call %d: %s appears %d times in %v, want exactly one entry", i, header, n, headers)
+			}
+		}
 	}
 }

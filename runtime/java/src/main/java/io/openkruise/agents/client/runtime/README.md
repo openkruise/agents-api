@@ -268,6 +268,47 @@ for (ProcessInfo p : procs) {
 }
 ```
 
+### Background Commands
+
+`runBackground` alone is the equivalent of the official E2B SDK's `commands.run(cmd, background=True)`: it starts the command and returns a `CommandHandle` (carrying the pid) without waiting for it. `run` is the blocking convenience that also waits. `disconnect()` and `connect(pid)` are not needed to start a background command: they are the counterparts of the official `CommandHandle.disconnect()` / `commands.connect(pid)` for the later lifecycle (detach without killing, re-attach by pid).
+
+```java
+// Background start: runBackground returns as soon as envd confirms the start
+// event (carrying the pid); the command keeps running in the sandbox afterwards.
+// timeoutMs(0) disables the command timeout (the official timeout=0; unset and
+// zero are both unbounded here, while the official SDK defaults to 60s).
+CommandHandle handle = client.commands.runBackground(
+    "sleep 60; echo done > /tmp/result.txt", new RunOptions().timeoutMs(0));
+System.out.println("pid = " + handle.getPid());
+
+// Disconnect drops the output subscription without killing the process;
+// this client process may exit now.
+handle.disconnect();
+
+// Later, from a NEW client process bound to the same sandbox: re-attach by
+// pid (persist the pid outside the process yourself) and wait for the end.
+CommandHandle h2 = client.commands.connect(pid);
+CommandResult res = h2.waitForCompletion();
+```
+
+Lifecycle notes:
+
+- `disconnect()`, a timeout, or a dropped connection only cut the output stream — the process keeps running in the sandbox. Killing is always an explicit operation (`CommandHandle.kill()` / `Commands.kill(pid)`).
+- `waitForCompletion()` releases the output stream when it returns — on completion and on error alike; `disconnect()` is only needed to stop reading before the command ends.
+- A non-zero exit code makes `run()` / `waitForCompletion()` throw `CommandExitException` carrying the exit code, stdout/stderr and the end-event error.
+- After a successful `kill()`, a subsequent `waitForCompletion()` returns the synthetic exit code -1 (envd itself also reports -1 for a SIGKILL).
+- Streaming stdout/stderr is delivered only to the connection that started the command; a reconnect receives no historical output. Redirect the command's output to a file and read it back with `Filesystem.readText` after reconnecting.
+- To reconnect from a new client process, the sandboxID and pid must be persisted outside the process (file/DB); without them the command cannot be attached to again.
+
+Command timeout vs sandbox lifetime — two different clocks:
+
+| Clock | Bounds | On expiry |
+|---|---|---|
+| `RunOptions.timeoutMs` (0 = no limit) | the command's output stream | the stream fails; the process keeps running in the sandbox |
+| sandbox lifetime (control plane, set at sandbox creation) | the whole sandbox | the sandbox is destroyed and the background process dies with it |
+
+A complete runnable two-phase example (background start → immediate return → disconnect → reconnect from a new process → wait → read the result file → kill) is `SandboxBackgroundCommandExample` in the e2b module (`e2b/java/src/main/java/io/openkruise/agents/client/examples/`); run its reconnect phase with `-kill` to kill the reconnected process early via `CommandHandle.kill()` (reporting the -1 exit for the killed process) instead of waiting for natural completion.
+
 ---
 
 ## 4. Filesystem (Filesystem)
@@ -298,7 +339,7 @@ read/write uses the HTTP `/files` endpoint.
 | Method                                                | Description                                         |
 |-------------------------------------------------------|-----------------------------------------------------|
 | `read(String path)`                                   | Read file content (`byte[]`)                        |
-| `read(String path, String user)`                      | Read file content (as specified user)               |
+| `read(String path, String user)`                      | Read file content (as specified user; omitted → envd's default user) |
 | `readText(String path)`                               | Read file content (`String`, UTF-8)                 |
 | `readText(String path, String user)`                  | Read file content (as specified user, UTF-8)        |
 | `readStream(String path)`                             | Stream file content (`InputStream`, must close)     |

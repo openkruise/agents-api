@@ -21,6 +21,8 @@ e2b/
 ├── api/                              #   OpenAPI-generated REST client (sandbox management)
 ├── sandbox.go                        #   Sandbox struct: Create / Connect / Pause / Kill
 ├── sandbox_api.go                    #   Low-level REST client (SandboxApi): List / GetInfo / Kill / ...
+├── volume.go                         #   VolumeApi (Create / Connect / List / Destroy) + Volume handle
+├── errors.go                         #   Typed errors: AuthenticationError / RateLimitError / VolumeError / ...
 └── config.go                         #   ConnectionConfig: Protocol / Scheme / Domain / API URL
 ```
 
@@ -108,8 +110,9 @@ Applied via `e2b.NewConnectionConfig(opts...)` or embedded in `Create/Connect` w
 | `WithAPIURL(url string)`              | **Highest priority**: directly overrides API base URL          |
 | `WithSandboxBaseURL(url string)`      | **Highest priority**: directly overrides sandbox envd base URL |
 | `WithCodeInterpreterPort(port int)`   | Code interpreter port, defaults to `49999`                     |
-| `WithRequestTimeout(d time.Duration)` | Timeout for single requests (list/kill/sendInput); also limits how long Start/ConnectToProcess wait for a command to start. Default 60s. 0 disables single-request timeouts — the wait for a command to start then still falls back to the 60s default |
+| `WithRequestTimeout(d time.Duration)` | Timeout for single requests (list/kill/sendInput); also limits how long Start/ConnectToProcess wait for a command to start. Default 60s. 0 disables single-request timeouts — the wait for a command to start then still falls back to the 60s default. `Create` on `VolumeApi` adds the server-side PVC wait to a positive timeout, so that value is a share of the whole call's budget, not a limit on it; 0 keeps `Create` without a timeout too |
 | `WithHTTPClient(client *http.Client)` | Custom HTTP client for API requests                            |
+| `WithHeaders(headers map[string]string)` | Additional request headers, merged over the configured ones (names compared case-insensitively); sent on the volume control plane and on envd runtime requests, not on the sandbox control plane (create/kill/list sandboxes). The Agents storage options of `VolumeApi.Create` are passed this way |
 
 #### Priority
 
@@ -167,6 +170,7 @@ e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
 | `WithEnvVars(map)`           | Environment variables injected into sandbox |
 | `WithAutoPause(bool)`        | Enable auto-pause                           |
 | `WithSecure(bool)`           | Enable secure mode                          |
+| `WithVolumeMounts([]api.SandboxVolumeMount)` | Mount volumes into the sandbox, see [Volumes](#volumes-volumeapi--volume) |
 
 ### Sandbox Instance Methods
 
@@ -269,6 +273,126 @@ fmt.Printf("Total: %d sandboxes\n", len(allSandboxes))
 
 ---
 
+## Volumes (VolumeApi / Volume)
+
+Volumes are persistent filesystems that can be mounted into sandboxes. The API follows the control plane of the official E2B SDK's `Volume`: `VolumeApi` manages the volume lifecycle on the control plane (`/volumes`), and a `Volume` instance is the handle to a volume (ID, name, token). The volume content operations of the official SDK are not part of this package: the Agents server does not serve the volume content API (`/volumecontent`), so read and write volume files through a sandbox the volume is mounted in.
+
+Full example: [examples/volume-example](../examples/volume-example) (create → mount into a sandbox and verify → reconnect → destroy; `-keep` leaves the volume and sandbox running; `-storage-class`, `-access-mode`, `-size` and `-wait-success-seconds` set the storage headers of `Create`, otherwise the StorageClass Agents marks as its default is used; `-check-auth` also verifies the 401 mapping, for clusters with API key authentication enabled). Mounting one volume several times with different subPaths: [examples/volume-subpath-example](../examples/volume-subpath-example).
+
+```go
+volApi := e2b.NewVolumeApi(e2b.NewConnectionConfig(
+	e2b.WithAPIKey("xxx"),
+	e2b.WithDomain("example.com"),
+))
+
+// Create a volume. The Agents storage options go in as the raw
+// x-e2b-kruise-volume-* headers through WithHeaders. Without the
+// storage-class header, the StorageClass Agents marks as its default is
+// used (not the Kubernetes default StorageClass).
+vol, err := volApi.Create(ctx, "my-vol", e2b.WithHeaders(map[string]string{
+	"x-e2b-kruise-volume-size":        "10Gi",
+	"x-e2b-kruise-volume-access-mode": "ReadWriteMany",
+}))
+if err != nil {
+	log.Fatal(err)
+}
+
+// Mount it into a new sandbox at /mnt/my-data
+sb, err := e2b.Create(ctx, "code-interpreter",
+	e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
+	e2b.WithVolumeMounts([]api.SandboxVolumeMount{{Name: vol.Name, Path: "/mnt/my-data"}}),
+)
+```
+
+### Mounting one volume several times with a subPath (Agents)
+
+`SandboxVolumeMount` carries a name and a path only, like the official SDK. On Agents the same volume can additionally be mounted at several paths, each exposing a `subPath` of it (or the whole volume), through the CSI mount metadata `e2b.agents.kruise.io/csi-volume-config`: a JSON array of `CSIMountConfig` whose `pvName` is the volume ID. The server merges each `subPath` into the volume's CSI path, so the mounts are views into the same volume. A mount path that also appears in `WithVolumeMounts` is served by this config, not by the `volumeMount`.
+
+```go
+import agentsv1alpha1 "github.com/openkruise/agents-api/agents/v1alpha1"
+
+csiMounts := []agentsv1alpha1.CSIMountConfig{
+	{PvName: vol.VolumeID, MountPath: "/mnt/my-vol/whole"},
+	{PvName: vol.VolumeID, MountPath: "/mnt/my-vol/data", SubPath: "data"},
+}
+raw, _ := json.Marshal(csiMounts)
+metadata := map[string]string{agentsv1alpha1.AnnotationCSIVolumeConfig: string(raw)}
+
+sb, err := e2b.Create(ctx, "code-interpreter",
+	e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
+	e2b.WithMetadata(metadata),
+)
+```
+
+### VolumeApi
+
+Every method accepts per-call `ConnectionConfigOption` overrides (`opts ...ConnectionConfigOption`), the counterpart of the official per-call connection opts.
+
+| Method                                                      | Description                                                                                   |
+|-------------------------------------------------------------|-----------------------------------------------------------------------------------------------|
+| `Create(ctx, name, opts...) (*Volume, error)`                | Create a volume (official: `Volume.create`); the Agents storage options below go in through `WithHeaders` |
+| `Connect(ctx, volumeID, opts...) (*Volume, error)`          | Connect to an existing volume by ID, resolved through `GET /volumes/{volumeID}` (official: `Volume.connect`); 404 returns `*VolumeNotFoundError` |
+| `GetInfo(ctx, volumeID, opts...) (*VolumeAndToken, error)`  | Volume info + token; 404 returns `*VolumeNotFoundError` (official: `Volume.getInfo`)            |
+| `List(ctx, opts...) ([]VolumeInfo, error)`                  | List all volumes; a null or empty body yields an empty list (official: `Volume.list`) |
+| `Destroy(ctx, volumeID, opts...) (bool, error)`             | Delete a volume; returns `false, nil` when it does not exist (official: `Volume.destroy`)       |
+
+Agents storage options for `Create` are passed as the raw `x-e2b-kruise-volume-*` extension headers through `WithHeaders`, the Go counterpart of the official `headers` connection option — there is no dedicated option per header. A header left out is filled from the StorageClass annotations `e2b.agents.kruise.io/default-volume-size` and `e2b.agents.kruise.io/default-volume-access-mode` when they exist; the access mode is required, so a `Create` without either the header or the annotation fails with 400, as does an omitted size without its annotation. Leaving out `x-e2b-kruise-volume-storage-class` selects the StorageClass Agents marks as its default, not the Kubernetes default StorageClass: a cluster whose only default is the Kubernetes one still needs the header, otherwise `Create` fails with 400. An explicit zero or negative size is rejected, and only StorageClasses with the `Immediate` binding mode are supported (`WaitForFirstConsumer` is rejected):
+
+| Header                                             | Meaning                                                                 |
+|----------------------------------------------------|-------------------------------------------------------------------------|
+| `x-e2b-kruise-volume-storage-class`                | StorageClass to use; empty resolves the class Agents marks as default (not the Kubernetes default class) |
+| `x-e2b-kruise-volume-access-mode`                  | `ReadWriteOnce`, `ReadOnlyMany`, `ReadWriteMany`, `ReadWriteOncePod`   |
+| `x-e2b-kruise-volume-size`                         | PVC size as a Kubernetes quantity, e.g. `"10Gi"`                       |
+| `x-e2b-kruise-volume-wait-success-seconds`         | How long to wait for the PVC to bind; 0, a negative or an empty value uses the server default of 60s. A positive `WithRequestTimeout` is extended by the wait the server applies (60s by default), so `Create` does not give up before the server answers; that value is a share of the whole call's budget, not a limit on it. With `WithRequestTimeout(0)` `Create` has no client timeout and is bounded by its context only |
+
+```go
+vol, err := volApi.Create(ctx, "my-volume", e2b.WithHeaders(map[string]string{
+	"x-e2b-kruise-volume-storage-class":        "standard",
+	"x-e2b-kruise-volume-access-mode":          "ReadWriteMany",
+	"x-e2b-kruise-volume-size":                 "10Gi",
+	"x-e2b-kruise-volume-wait-success-seconds": "30",
+}))
+```
+
+`WithHeaders` merges the headers over the ones configured on the connection, for that call only, and composes with the other per-call options; header names are compared case-insensitively, so a per-call header replaces a configured one with the same name in another spelling. On volume control-plane requests the authentication headers are applied last, so a header cannot override `X-API-Key`.
+
+`Volume` holds `VolumeID`, `Name`, `Token` and `Domain` (`Token` and `Domain` are reserved by the official API and empty on Agents) and is also constructible locally with `NewVolume(volumeID, name, token, domain string, config *ConnectionConfig)` — the official `new Volume(...)` constructor, without an API call.
+
+### Errors
+
+Volume failures are returned as typed errors, following the official error hierarchy:
+
+| HTTP            | Error type                                       |
+|-----------------|--------------------------------------------------|
+| 401             | `*AuthenticationError`                           |
+| 429             | `*RateLimitError`                                |
+| 503             | `*ServiceBusyError`                              |
+| 404 on a volume | `*VolumeNotFoundError` (embeds `VolumeError`)     |
+| other           | `*VolumeError{StatusCode, Message}`              |
+
+The message is the body's `message` field, falling back to the status text (`"<status>: <message>"` for `VolumeError`). Use `e2b.AsVolumeError(err)` to unwrap the embedded `VolumeError`:
+
+```go
+if _, err := volApi.GetInfo(ctx, "missing"); err != nil {
+    var notFound *e2b.VolumeNotFoundError
+    if errors.As(err, &notFound) {
+        // volume does not exist
+    }
+}
+if volErr, ok := e2b.AsVolumeError(err); ok {
+    // any volume error (VolumeError / VolumeNotFoundError)
+    fmt.Println(volErr.StatusCode, volErr.Message)
+}
+```
+
+### Timeouts
+
+- Control plane requests (`Create`, `Connect`, `GetInfo`, `List`, `Destroy`) are bounded by the request timeout (default 60s), per-call overridable with `WithRequestTimeout`. A custom `WithHTTPClient` client is used as is, so its own timeouts apply.
+
+> Platform note (OpenKruise Agents): the volume API is served only when the controller runs with `--e2b-enable-volume-api`; the current upstream does not serve the `/volumecontent` routes, returns an empty volume token, and does not return `volumeMounts` in sandbox detail/list responses. The SDK therefore offers the volume control plane only; read and write volume files through a sandbox the volume is mounted in. On Agents, `Connect` and `GetInfo` only resolve a volume by its ID (a name yields `VolumeNotFoundError`), whereas the official control plane accepts either. Mounting volumes into sandboxes works on the current upstream but needs a CSI-enabled template; the official default template name (`code-interpreter`) may not exist on a given cluster, so pick one from `GET /templates`.
+
+---
+
 ## Command Execution (Commands)
 
 Operate in-container processes via `sb.Commands`. Uses the envd `Process` gRPC service under the hood.
@@ -344,6 +468,54 @@ ErrorMessage   string
 }
 ```
 
+### Background Commands
+
+`Commands.Start` alone is the equivalent of the official E2B SDK's
+`commands.run(cmd, background=True)`: it starts the command and returns a
+handle (carrying the pid) without waiting for it. `Commands.Run` is the
+blocking convenience that also waits; the wait/no-wait choice is expressed in
+the method layer — the same shape as the Java SDK's `run` vs `runBackground`.
+`Disconnect` and `ConnectToProcess` are not needed to start a background
+command: they are the counterparts of the official `CommandHandle.disconnect()`
+/ `commands.connect(pid)` for the later lifecycle (detach without killing,
+re-attach by pid). There is no `RunOpts.Background` flag.
+
+```go
+// Background start: Start returns as soon as envd confirms the start event
+// (carrying the pid); the command keeps running in the sandbox afterwards.
+// Timeout: 0 disables the command timeout (the official timeout=0; unset and
+// zero are both unbounded here, while the official SDK defaults to 60s).
+h, _ := sb.Commands.Start(ctx, "sleep 60; echo done > /tmp/result.txt", runtime.RunOpts{Timeout: 0})
+fmt.Println("pid =", h.Pid())
+
+// Disconnect drops the output subscription without killing the process;
+// this client process may exit now.
+h.Disconnect()
+
+// Later, from a NEW client process: re-attach the sandbox by ID (resumes it
+// if paused), then subscribe to the running command by pid and wait.
+sb2, _ := e2b.Connect(ctx, sandboxID) // persist sandboxID + pid outside the process yourself
+h2, _ := sb2.Commands.ConnectToProcess(ctx, pid)
+res, _ := h2.Wait(nil, nil)
+```
+
+Lifecycle notes:
+
+- `Disconnect`, a timeout, or a dropped connection only cut the output stream — the process keeps running in the sandbox. Killing is always an explicit operation (`CommandHandle.Kill` / `Commands.Kill`).
+- `Wait` releases the output stream when it returns — on completion and on error alike; `Disconnect` is only needed to stop reading before the command ends.
+- A non-zero exit code makes `Wait` return `*CommandExitError` alongside the result.
+- Streaming stdout/stderr is delivered only to the connection that started the command; a reconnect receives no historical output. Redirect the command's output to a file and read it back with `sb.Files.Read` after reconnecting.
+- To reconnect from a new client process, the sandboxID and pid must be persisted outside the process (file/DB); without them the command cannot be attached to again.
+
+Command timeout vs sandbox lifetime — two different clocks:
+
+| Clock | Bounds | On expiry |
+|---|---|---|
+| `RunOpts.Timeout` (0 = no limit) | the command's output stream | the stream fails; the process keeps running in the sandbox |
+| sandbox lifetime (control plane, `e2b.WithTimeout` at creation) | the whole sandbox | the sandbox is destroyed and the background process dies with it |
+
+A complete runnable two-phase example (background start → disconnect → reconnect from a new process → wait → read the result file → kill) is in [examples/background-command](../examples/background-command); run its reconnect phase with `-kill` to kill the reconnected process early via `CommandHandle.Kill` (surfacing envd's -1 exit for the killed process as `*CommandExitError`) instead of waiting for natural completion.
+
 ### Examples
 
 ```go
@@ -377,7 +549,7 @@ the HTTP `/files` endpoint.
 | `MakeDir(ctx, path) (bool, error)`                                  | Recursively create directory; returns `false, nil` if exists |
 | `Rename(ctx, oldPath, newPath) (*EntryInfo, error)`                 | Rename / move                                                |
 | `Remove(ctx, path) error`                                           | Delete file or directory                                     |
-| `Read(ctx, path, user...) ([]byte, error)`                          | Read file content (binary); `user` defaults to `"node"`      |
+| `Read(ctx, path, user...) ([]byte, error)`                          | Read file content (binary); `user` optional, omitted → envd's default user      |
 | `ReadText(ctx, path, user...) (string, error)`                      | Read file content (text)                                     |
 | `ReadStream(ctx, path, user...) (io.ReadCloser, error)`             | Stream file content; caller must Close                      |
 | `Write(ctx, path, data []byte, user...) (*WriteInfo, error)`        | Write file content (binary); auto-creates parent dirs        |
