@@ -60,8 +60,9 @@ type Config struct {
 	// RuntimeToken is the token used to authenticate with the runtime.
 	RuntimeToken string
 
-	// SandboxBaseURL, when non-empty, fully overrides Protocol/Domain based
-	// URL composition. The final runtime URL is "<SandboxBaseURL>/<sandboxID>".
+	// SandboxBaseURL, when non-empty, fully overrides Scheme/Domain based URL
+	// composition and is used as the base URL as-is; the sandbox ID is sent
+	// in the "e2b-sandbox-id" header (see SandboxHeaders), not in the path.
 	SandboxBaseURL string
 
 	// CodeInterpreterBaseURL, when non-empty, fully overrides the code

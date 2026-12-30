@@ -474,6 +474,14 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
 
 ### Fixed
 
+- Go: `WithSandboxBaseURL` / `ConnectionConfig.SandboxBaseURL` is now used as the envd base URL
+  as-is (trailing slashes trimmed) instead of having the sandbox ID appended to its path
+  (`e2b/config.go`, `GetSandboxURL` and `GetCodeInterpreterURL`). sandbox-gateway routes
+  header-based requests on `e2b-sandbox-id` / `e2b-sandbox-port` and forwards the path
+  unchanged, so the former `<base>/<sandboxID>/process.Process/List` path reached envd with
+  the sandbox ID still in it and failed with a 404 on every Commands/Files/CodeInterpreter
+  call. The Go SDK now matches the Java SDK (`E2BURLBuilder`), which already returned the
+  custom base URL directly.
 - Go: `e2b.Create` no longer double-prefixes a failed sandbox creation.
   `CreateSandbox` already wraps the error with `"failed to create sandbox: "`, so the former additional prefix produced the doubled
   `"failed to create sandbox: failed to create sandbox: ..."` seen by

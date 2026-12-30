@@ -6,6 +6,7 @@ import (
 	"net/textproto"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,7 +48,11 @@ type ConnectionConfig struct {
 	Protocol Protocol
 	// APIURL overrides the full API base URL. Highest priority, bypasses Protocol/Domain.
 	APIURL string
-	// SandboxBaseURL overrides the sandbox envd base URL pattern. Highest priority, bypasses Protocol/Domain.
+	// SandboxBaseURL overrides the sandbox envd base URL. Highest priority,
+	// bypasses Protocol/Domain. It is used as-is (trailing slashes trimmed):
+	// the sandbox ID and port are not put into the path but sent in the
+	// "e2b-sandbox-id" / "e2b-sandbox-port" headers, which the gateway
+	// routes on while forwarding the path unchanged.
 	SandboxBaseURL string
 	// Debug enables debug mode, skipping certain API calls.
 	Debug bool
@@ -244,7 +249,7 @@ func (c *ConnectionConfig) GetAPIURL() string {
 // GetSandboxURL returns the envd API URL for a given sandbox.
 func (c *ConnectionConfig) GetSandboxURL(sandboxID string) string {
 	if c.SandboxBaseURL != "" {
-		return fmt.Sprintf("%s/%s", c.SandboxBaseURL, sandboxID)
+		return strings.TrimRight(c.SandboxBaseURL, "/")
 	}
 	scheme := c.getScheme()
 	port := c.runtimePort()
@@ -262,10 +267,11 @@ func (c *ConnectionConfig) GetSandboxURL(sandboxID string) string {
 //	PRIVATE: <scheme>://<domain>/kruise/<sandboxID>/<codeInterpreterPort>
 //
 // When SandboxBaseURL is set, it takes priority and the same gateway URL as
-// GetSandboxURL is returned (port routing via the "e2b-sandbox-port" header).
+// GetSandboxURL is returned as-is (sandbox routing via the "e2b-sandbox-id"
+// header, port routing via the "e2b-sandbox-port" header).
 func (c *ConnectionConfig) GetCodeInterpreterURL(sandboxID string) string {
 	if c.SandboxBaseURL != "" {
-		return fmt.Sprintf("%s/%s", c.SandboxBaseURL, sandboxID)
+		return strings.TrimRight(c.SandboxBaseURL, "/")
 	}
 	scheme := c.getScheme()
 	port := c.codeInterpreterPort()
