@@ -55,13 +55,32 @@ func TestGetCodeInterpreterURLBaseURLOverride(t *testing.T) {
 		WithDomain("example.com"),
 		WithSandboxBaseURL("https://gw.example.com"),
 	)
-	// With an explicit gateway override, both services share the same URL
-	// and the port is routed via the "e2b-sandbox-port" header.
-	if got, want := cfg.GetSandboxURL("sbx"), "https://gw.example.com/sbx"; got != want {
+	// With an explicit gateway override, both services share the same URL,
+	// returned as-is: the sandbox is routed via the "e2b-sandbox-id" header
+	// and the port via the "e2b-sandbox-port" header, so the sandbox ID must
+	// not be appended to the path (envd would receive an unknown procedure path).
+	if got, want := cfg.GetSandboxURL("sbx"), "https://gw.example.com"; got != want {
 		t.Errorf("GetSandboxURL() = %q, want %q", got, want)
 	}
-	if got, want := cfg.GetCodeInterpreterURL("sbx"), "https://gw.example.com/sbx"; got != want {
+	if got, want := cfg.GetCodeInterpreterURL("sbx"), "https://gw.example.com"; got != want {
 		t.Errorf("GetCodeInterpreterURL() = %q, want %q", got, want)
+	}
+}
+
+func TestGetCodeInterpreterURLBaseURLTrimsTrailingSlash(t *testing.T) {
+	cfg := NewConnectionConfig(
+		WithDomain("example.com"),
+		WithSandboxBaseURL("https://gw.example.com/sandbox-gateway///"),
+	)
+	// Trailing slashes are trimmed so the connect client does not build a
+	// "//process.Process/List" path from them; the path prefix is kept as-is.
+	for name, got := range map[string]string{
+		"GetSandboxURL":         cfg.GetSandboxURL("sbx"),
+		"GetCodeInterpreterURL": cfg.GetCodeInterpreterURL("sbx"),
+	} {
+		if want := "https://gw.example.com/sandbox-gateway"; got != want {
+			t.Errorf("%s() = %q, want %q", name, got, want)
+		}
 	}
 }
 
@@ -124,15 +143,16 @@ func TestToEnvdConfigCodeInterpreterEndToEnd(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	// Full chain: e2b config -> toEnvdConfig -> runtime.NewWithConfig ->
-	// CodeInterpreter request must reach the gateway URL (<base>/<sandboxID>,
-	// port routed via the header) with the code-interpreter port header.
+	// CodeInterpreter request must reach the gateway URL (base URL as-is, the
+	// sandbox ID and port routed via the headers) with the code-interpreter
+	// port header; the path is the bare procedure path, as envd expects it.
 	cfg := NewConnectionConfig(WithSandboxBaseURL(server.URL))
 	client := runtime.NewWithConfig("sbx-e2e", cfg.toEnvdConfig("sbx-e2e"))
 	if _, err := client.CodeInterpreter.ListContexts(context.Background()); err != nil {
 		t.Fatalf("ListContexts() error = %v", err)
 	}
-	if gotPath != "/sbx-e2e/contexts" {
-		t.Errorf("request path = %q, want /sbx-e2e/contexts", gotPath)
+	if gotPath != "/contexts" {
+		t.Errorf("request path = %q, want /contexts", gotPath)
 	}
 	if gotPort != "49999" {
 		t.Errorf("e2b-sandbox-port = %q, want 49999", gotPort)
