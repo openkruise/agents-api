@@ -108,7 +108,7 @@ cleanup-test-e2e:
 # .github/workflows/test-e2b-python.yaml.
 .PHONY: test-e2b-patch
 test-e2b-patch:
-	cd e2b/python && pip install -e ".[dev]" $(if $(E2B_VERSION),e2b==$(E2B_VERSION)) $(if $(CODE_INTERPRETER_VERSION),e2b-code-interpreter==$(CODE_INTERPRETER_VERSION)) && pytest tests/ -v
+	cd e2b/python && pip install -e ".[dev,custom-template]" $(if $(E2B_VERSION),e2b==$(E2B_VERSION)) $(if $(CODE_INTERPRETER_VERSION),e2b-code-interpreter==$(CODE_INTERPRETER_VERSION)) && pytest tests/ -v
 
 # ==================== Module Dependencies ====================
 
