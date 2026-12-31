@@ -57,9 +57,9 @@ func main() {
 	fmt.Printf("Sandbox ID: %s\n", c.SandboxID())
 	fmt.Printf("runtime URL: %s\n", c.RuntimeURL())
 
-	// ========== 1. Command Operations Demo ==========
-	fmt.Println("\n--- Command Operations Demo ---")
-	demonstrateCommandOperations(ctx, c.Commands)
+	// Command operations are not demonstrated here: they are shared with the
+	// e2b SDK and demonstrated by examples/e2b-example. The step numbers
+	// below are kept in sync with that example.
 
 	// ========== 2. Filesystem Operations Demo ==========
 	fmt.Println("\n--- Filesystem Operations Demo ---")
@@ -335,99 +335,6 @@ func demonstrateCodeInterpreter(ctx context.Context, codeInterpreter *runtime.Co
 	} else {
 		fmt.Println("    No code error reported")
 	}
-}
-
-// demonstrateCommandOperations exercises the Commands API surface.
-func demonstrateCommandOperations(ctx context.Context, commands *runtime.Commands) {
-	// 1. Run a simple foreground command.
-	fmt.Println("\n[1] Running 'pwd'...")
-	if result, err := commands.Run(ctx, "pwd"); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	} else {
-		fmt.Printf("    Exit: %d, Stdout: %s", result.ExitCode, result.Stdout)
-	}
-
-	// 2. Run a command with custom envs and cwd.
-	fmt.Println("\n[2] Running with env vars and cwd...")
-	if result, err := commands.Run(ctx, "echo $TEST_VAR && pwd", runtime.RunOpts{
-		Cwd:  "/tmp",
-		Envs: map[string]string{"TEST_VAR": "hello-from-go-sdk"},
-	}); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	} else {
-		fmt.Printf("    Exit: %d, Stdout: %s", result.ExitCode, result.Stdout)
-	}
-
-	// 3. List current processes.
-	fmt.Println("\n[3] Listing current processes...")
-	listProcesses(ctx, commands)
-
-	// 4. Start a long-running background process.
-	fmt.Println("\n[4] Starting background process: sleep 60...")
-	handle, err := commands.Start(ctx, "sleep 60")
-	if err != nil {
-		fmt.Printf("    Error starting background process: %v\n", err)
-		return
-	}
-	pid := handle.Pid()
-	fmt.Printf("    Started background process with PID: %d\n", pid)
-	time.Sleep(time.Second)
-
-	// 5. Verify the process appears in the list.
-	fmt.Println("\n[5] Listing processes again (should include new one)...")
-	listProcesses(ctx, commands)
-
-	// 6. Try sending input (expected to be a no-op for `sleep`).
-	fmt.Println("\n[6] Sending stdin to background process...")
-	if err := commands.SendStdin(ctx, pid, "sample input\n"); err != nil {
-		fmt.Printf("    Send stdin failed (expected for non-interactive process): %v\n", err)
-	} else {
-		fmt.Printf("    Sent input to PID: %d\n", pid)
-	}
-
-	// 7. Kill the background process.
-	fmt.Println("\n[7] Killing background process...")
-	if killed, err := commands.Kill(ctx, pid); err != nil {
-		fmt.Printf("    Error: %v\n", err)
-	} else {
-		fmt.Printf("    Kill PID %d: %v\n", pid, killed)
-	}
-
-	// 8. Verify the process is gone.
-	time.Sleep(time.Second)
-	fmt.Println("\n[8] Verifying process termination...")
-	if running := isProcessRunning(ctx, commands, pid); running {
-		fmt.Printf("    Warning: Process %d still running\n", pid)
-	} else {
-		fmt.Printf("    Verified: Process %d is no longer running\n", pid)
-	}
-}
-
-// listProcesses prints the currently running processes.
-func listProcesses(ctx context.Context, commands *runtime.Commands) {
-	processes, err := commands.List(ctx)
-	if err != nil {
-		fmt.Printf("    Error: %v\n", err)
-		return
-	}
-	fmt.Printf("    Running processes: %d\n", len(processes))
-	for _, p := range processes {
-		fmt.Printf("      - PID: %d, Cmd: %s, Cwd: %s\n", p.Pid, p.Cmd, p.Cwd)
-	}
-}
-
-// isProcessRunning checks whether a process with the given PID is in the list.
-func isProcessRunning(ctx context.Context, commands *runtime.Commands, pid uint32) bool {
-	processes, err := commands.List(ctx)
-	if err != nil {
-		return false
-	}
-	for _, p := range processes {
-		if p.Pid == pid {
-			return true
-		}
-	}
-	return false
 }
 
 // demonstrateFileOperations exercises the official envd Filesystem gRPC API

@@ -10,34 +10,57 @@ import io.openkruise.agents.client.runtime.codeinterpreter.RunCodeLanguage;
 import io.openkruise.agents.client.runtime.codeinterpreter.RunCodeOptions;
 import okhttp3.OkHttpClient;
 
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.security.KeyStore;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 
 /**
  * E2B Sandbox Code Interpreter Example
  * Demonstrates basic code execution with Python and JavaScript.
+ *
+ * <p>Environment variables (defaults in parentheses), like the other demos:
+ * <ul>
+ *   <li>{@code E2B_TEMPLATE}  -> template ({@code code-interpreter})
+ *   <li>{@code E2B_PROTOCOL}  -> protocol ({@code PRIVATE}; {@code NATIVE} for subdomain routing)
+ *   <li>{@code E2B_SCHEME}    -> scheme (derived: {@code https} when SSL_CERT_FILE is set, else {@code http})
+ *   <li>{@code SSL_CERT_FILE} -> CA bundle trusted for https (PEM)
+ * </ul>
+ * {@code E2B_API_KEY} and {@code E2B_DOMAIN} are read by
+ * {@link ConnectionConfig.Builder} defaults.
  */
 public class SandboxCodeInterpreterExample {
-    private static final String TEMPLATE = "code-interpreter";
+    private static final String DEFAULT_TEMPLATE = "code-interpreter";
+
+    /** Longer than the SDK defaults: code execution and context operations
+     *  can take a while on a cold runtime. */
+    private static final long CONNECT_TIMEOUT_SECONDS = 30;
+    private static final long READ_TIMEOUT_SECONDS = 120;
+
+    private static String envOr(String key, String fallback) {
+        String v = System.getenv(key);
+        return (v == null || v.isEmpty()) ? fallback : v;
+    }
 
     public static void main(String[] args) {
         System.out.println("========== E2B Sandbox Code Interpreter Example ==========\n");
 
-        OkHttpClient customClient=new OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(120,TimeUnit.SECONDS)
-            .build();
-
-        // Reads E2B_API_KEY and E2B_DOMAIN from environment variables as defaults
-        ConnectionConfig config = new ConnectionConfig.Builder().httpClient(customClient).build();
+        ConnectionConfig config = buildConfig();
 
         SandboxApi api = new SandboxApi(config);
         String sandboxId = null;
 
         try {
-            Sandbox sandbox = api.create(TEMPLATE);
+            Sandbox sandbox = api.create(envOr("E2B_TEMPLATE", DEFAULT_TEMPLATE));
             sandboxId = sandbox.getSandboxID();
             System.out.printf("✓ Sandbox created: %s%n%n", sandboxId);
 
@@ -121,5 +144,68 @@ public class SandboxCodeInterpreterExample {
                 }
             }
         }
+    }
+
+    /** Builds the connection config the same way as the other demos: private
+     *  path-gateway routing by default, scheme derived from SSL_CERT_FILE
+     *  presence, custom trust store for self-signed CAs. The HTTP client keeps
+     *  this example's longer timeouts. */
+    private static ConnectionConfig buildConfig() {
+        String template = envOr("E2B_TEMPLATE", DEFAULT_TEMPLATE);
+
+        // Default to the private path-gateway routing ({domain}/kruise/...);
+        // set E2B_PROTOCOL=NATIVE for subdomain-based routing.
+        String protocol = envOr("E2B_PROTOCOL", "PRIVATE");
+
+        // Derive scheme from SSL_CERT_FILE presence unless set explicitly.
+        String scheme = envOr("E2B_SCHEME", "");
+        String certFile = System.getenv("SSL_CERT_FILE");
+        if (scheme.isEmpty()) {
+            scheme = (certFile != null && !certFile.isEmpty()) ? "https" : "http";
+        }
+
+        System.out.printf("Config: template=%s, protocol=%s, scheme=%s%n%n",
+            template, protocol, scheme);
+
+        OkHttpClient.Builder clientBuilder = new OkHttpClient.Builder()
+            .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+        // Trust the CA bundle from SSL_CERT_FILE (self-signed environments).
+        if (certFile != null && !certFile.isEmpty() && "https".equals(scheme)) {
+            try {
+                applyTrust(clientBuilder, certFile);
+            } catch (Exception e) {
+                throw new IllegalStateException("Failed to load SSL_CERT_FILE " + certFile, e);
+            }
+        }
+
+        // Reads E2B_API_KEY and E2B_DOMAIN from environment variables.
+        return new ConnectionConfig.Builder()
+            .protocol(ConnectionConfig.Protocol.valueOf(protocol.toUpperCase()))
+            .scheme(scheme)
+            .httpClient(clientBuilder.build())
+            .build();
+    }
+
+    /** Makes the client trust only the PEM CA bundle at the given path,
+     *  replacing the platform default trust store (self-signed
+     *  environments). */
+    private static void applyTrust(OkHttpClient.Builder clientBuilder, String certFile) throws Exception {
+        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        KeyStore keyStore = KeyStore.getInstance(KeyStore.getDefaultType());
+        keyStore.load(null, null);
+        try (InputStream in = new FileInputStream(certFile)) {
+            int i = 0;
+            for (Certificate cert : cf.generateCertificates(in)) {
+                keyStore.setCertificateEntry("ca-" + i++, cert);
+            }
+        }
+        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(keyStore);
+        X509TrustManager trustManager = (X509TrustManager) tmf.getTrustManagers()[0];
+        SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(null, new TrustManager[]{trustManager}, null);
+        clientBuilder.sslSocketFactory(sslContext.getSocketFactory(), trustManager);
     }
 }

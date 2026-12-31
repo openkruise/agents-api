@@ -316,7 +316,9 @@ func runReconnect(killEarly bool) int {
 
 	// [5] Wait for the command to end. Output produced BEFORE this connect is
 	// not replayed (streaming goes only to the starting connection), so the
-	// result is read from the file in [6], not from res.Stdout.
+	// result is read from the file in [6], not from res.Stdout: output the
+	// job produces from now on would arrive through ConnectOpts.OnStdout /
+	// OnStderr and in res.Stdout.
 	// With -kill the reconnected handle kills the process first — kill is an
 	// explicit, connection-independent operation, so the handle that just
 	// attached can terminate a process started by a different connection.
@@ -331,7 +333,7 @@ func runReconnect(killEarly bool) int {
 	} else {
 		fmt.Println("\n[5] wait for the command to finish (Wait)...")
 	}
-	res, err := handle.Wait(nil, nil)
+	res, err := handle.Wait()
 	if err != nil {
 		// A non-zero exit surfaces as *CommandExitError with the full result
 		// attached. The expected case here is the -kill path: envd reports
