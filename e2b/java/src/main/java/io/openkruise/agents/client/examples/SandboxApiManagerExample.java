@@ -5,6 +5,7 @@ import java.io.InputStream;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
+import java.util.Arrays;
 import java.util.List;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
@@ -158,16 +159,32 @@ public class SandboxApiManagerExample {
 
             // [3] Restore: create a sandbox with the snapshot ID as the
             // template ID.
+            //
+            // Whether the restored sandbox carries the files written before
+            // the snapshot is a server-side setting: the sandbox controller
+            // passes the snapshot ID to the runtime through a pod annotation
+            // only when it is started with --checkpoint-id-annotation-key
+            // <key>. Without that flag the restored sandbox starts from the
+            // template image and the marker file is missing. The E2B API does
+            // not report the flag, so the SDK cannot check it beforehand; the
+            // read below is the only signal.
             System.out.println("\n[3] Restoring the snapshot (sandbox created with the snapshot ID as template)...");
             Sandbox restored = api.create(new NewSandbox().templateID(snapshotID).timeout(120));
             System.out.println("    Restored sandbox: " + restored.getSandboxID());
             try {
-                String content = restored.files.readText(markerPath);
-                if (content.trim().equals(marker)) {
-                    System.out.printf("    PASS: %s holds \"%s\" in the restored sandbox%n", markerPath, marker);
-                } else {
-                    System.out.printf("    FAIL: %s holds \"%s\" in the restored sandbox, expected \"%s\"%n",
-                        markerPath, content.trim(), marker);
+                try {
+                    String content = restored.files.readText(markerPath);
+                    if (content.trim().equals(marker)) {
+                        System.out.printf("    PASS: %s holds \"%s\" in the restored sandbox%n", markerPath, marker);
+                    } else {
+                        System.out.printf("    FAIL: %s holds \"%s\" in the restored sandbox, expected \"%s\"%n",
+                            markerPath, content.trim(), marker);
+                    }
+                } catch (RuntimeException e) {
+                    // Like the Go e2b-example: report and carry on, the steps
+                    // below do not depend on the restored sandbox.
+                    System.out.printf("    Error reading %s in the restored sandbox: %s%n", markerPath, e.getMessage());
+                    System.out.println("    Hint: when the file is missing, the server most likely does not restore the filesystem; check whether the sandbox controller runs with --checkpoint-id-annotation-key <key>");
                 }
             } finally {
                 api.kill(restored.getSandboxID());
@@ -256,11 +273,12 @@ public class SandboxApiManagerExample {
             }
 
             // 13. Update the network configuration of a running sandbox. The
-            // egress configuration is replaced as a whole: Kruise Agents
-            // ignores allow_internet_access, and the rules that are not given
-            // again are cleared.
-            api.updateNetwork(sandboxId, new SandboxNetworkUpdateConfig().allowInternetAccess(true));
-            System.out.println("Network updated: the egress configuration was replaced");
+            // egress configuration is replaced as a whole: the rules that are
+            // not given again are cleared. allowOut and denyOut apply to every
+            // sandbox; allowInternetAccess only to a sandbox created with the
+            // network-policy annotation (README section 8).
+            api.updateNetwork(sandboxId, new SandboxNetworkUpdateConfig().denyOut(Arrays.asList("203.0.113.0/24")));
+            System.out.println("Network updated: 203.0.113.0/24 is denied, the other egress configuration was replaced");
 
             // 8. Destroy sandbox
             api.kill(sandboxId);

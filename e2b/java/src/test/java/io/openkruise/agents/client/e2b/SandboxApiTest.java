@@ -139,6 +139,19 @@ public class SandboxApiTest {
     }
 
     @Test(timeout = 30000)
+    public void listSnapshotsLeavesOutABlankCursorAndANonPositiveLimit() throws Exception {
+        try (ManagementMockServer server = ManagementMockServer.start(
+                request -> Reply.json(200, "[{\"snapshotID\":\"snap-1\",\"names\":[]}]"))) {
+            SnapshotListResult result = apiFor(server).listSnapshots("sbx-1", "  ", 0);
+
+            assertEquals(1, result.getSnapshots().size());
+            // The cursor of an exhausted list is "": sent back as nextToken= it
+            // would make Kruise Agents read the first page again.
+            assertEquals("sandboxID=sbx-1", server.last().query);
+        }
+    }
+
+    @Test(timeout = 30000)
     public void listSnapshotsHandlesAListWithoutABody() throws Exception {
         try (ManagementMockServer server = ManagementMockServer.start(request -> Reply.empty(200))) {
             SnapshotListResult result = apiFor(server).listSnapshots("sbx-1");

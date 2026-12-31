@@ -172,7 +172,7 @@ OnStderr       func (string) // stderr 回调，每到达一块就调用一次
 |----------------------------------------------------|---------------------------------------|
 | `Pid() uint32`                                     | 返回进程 PID                              |
 | `Wait() (*CommandResult, error)`                    | 阻塞直到输出流结束；非 0 退出码会附带 `*CommandExitError`。可多次调用 |
-| `IsCompleted() bool`                                | 是否已收到结束事件；不会阻塞                     |
+| `IsCompleted() bool`                                | 是否已收到结束事件且输出流已随之关闭；不会阻塞 |
 | `Disconnect()`                                     | 断开订阅但**不杀进程**                         |
 | `Kill() bool`                                      | 杀掉进程（SIGKILL）                            |
 

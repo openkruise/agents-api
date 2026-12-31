@@ -15,6 +15,7 @@ import io.openkruise.agents.client.runtime.envd.process.StartResponse;
 import io.openkruise.agents.client.runtime.envd.process.StreamInputRequest;
 import io.openkruise.agents.client.runtime.envd.process.UpdateRequest;
 import io.openkruise.agents.client.runtime.exceptions.SandboxException;
+import io.openkruise.agents.client.runtime.utils.MessageStream;
 import org.junit.Test;
 
 import java.io.ByteArrayInputStream;
@@ -28,9 +29,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
@@ -92,6 +97,13 @@ public class CommandsTest {
 
     private static byte[] errorTrailerFrame(String json) {
         return envelopeFrame(0x02, json.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** The acknowledgement of a client-streaming call as connect-go writes
+     * it (checked against the handler's actual bytes): the empty response
+     * message as one frame, then the end-of-stream frame. */
+    private static byte[] streamInputAck() {
+        return envelopeFrame(0x00, new byte[0]);
     }
 
     // ------------------------------------------------------------------
@@ -294,6 +306,21 @@ public class CommandsTest {
             }
             out.flush();
             out.close();
+        }
+
+        /** Answers with the given status, content type and body: the shape
+         * of a rejection that never reaches the handler (a proxy in between,
+         * a content type the server refuses), never of this RPC's success. */
+        void respondStatus(HttpExchange exchange, int status, String contentType, byte[] body) throws IOException {
+            if (contentType != null) {
+                exchange.getResponseHeaders().set("Content-Type", contentType);
+            }
+            exchange.sendResponseHeaders(status, body.length == 0 ? -1 : body.length);
+            if (body.length > 0) {
+                OutputStream out = exchange.getResponseBody();
+                out.write(body);
+            }
+            exchange.close();
         }
 
         /** Sends the frames, flushes them to the client, then blocks until
@@ -1016,10 +1043,11 @@ public class CommandsTest {
         }
     }
 
-    /** Blocks until the handle's background read thread is parked inside
-     * ConnectStreamReader.hasNext() — past every completion check the read
-     * loop makes, waiting for a frame that cannot arrive until the test
-     * releases it. A stdout callback cannot establish this: it fires inside
+    /** Blocks until the handle's background read thread is parked inside the
+     * stream's hasNext() — past every completion check the read loop makes,
+     * waiting for a frame that cannot arrive until the test releases it
+     * (ConnectStreamReader over a silent server, or a ScriptedStream). A
+     * stdout callback cannot establish this: it fires inside
      * processResponse, before the loop's post-frame check, so a claim
      * landing in that window makes the reader break on the claim and skip
      * the staged frames — a legal outcome, but not what a test about the
@@ -1038,7 +1066,8 @@ public class CommandsTest {
                 lastStack = thread.getStackTrace();
                 for (StackTraceElement frame : lastStack) {
                     if ("hasNext".equals(frame.getMethodName())
-                        && frame.getClassName().endsWith("ConnectStreamReader")) {
+                        && (frame.getClassName().endsWith("ConnectStreamReader")
+                            || frame.getClassName().endsWith("ScriptedStream"))) {
                         return;
                     }
                 }
@@ -1117,6 +1146,262 @@ public class CommandsTest {
             assertFalse("a kill after the real end event must not claim the handle",
                 handle.kill());
         }
+    }
+
+    /** Blocks until the given thread's stack contains a frame with the
+     * named method: a happens-before the test can rely on without a timing
+     * margin. Bounded: a thread that never gets there must fail the
+     * assertions, not hang the test. */
+    private static void awaitThreadInMethod(Thread thread, String method) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5_000L;
+        StackTraceElement[] lastStack = null;
+        while (System.currentTimeMillis() < deadline) {
+            lastStack = thread.getStackTrace();
+            for (StackTraceElement frame : lastStack) {
+                if (method.equals(frame.getMethodName())) {
+                    return;
+                }
+            }
+            Thread.sleep(1);
+        }
+        fail("thread " + thread.getName() + " never reached " + method + "(); last stack: "
+            + java.util.Arrays.toString(lastStack));
+    }
+
+    /** A hand-fed command output stream for the handles built directly by
+     * the tests below: the frames the test offers, then silence until the
+     * stream is closed. close() is observable (closing) and can be held
+     * (holdClose) so a test can act between the handle's release of the
+     * stream and the end of its read loop; once closed, a reader that
+     * re-enters hasNext() gets the okio "closed" IllegalStateException —
+     * not the IOException a canceled call produces — when asked to. */
+    private static final class ScriptedStream implements MessageStream<StartResponse> {
+        private static final Object CLOSED = new Object();
+        private final BlockingQueue<Object> items = new LinkedBlockingQueue<>();
+        private StartResponse next;
+        /** Counted down when close() was entered. */
+        final CountDownLatch closing = new CountDownLatch(1);
+        /** When set, close() blocks until it is counted down. */
+        volatile CountDownLatch holdClose;
+        /** When set, hasNext() throws IllegalStateException("closed") after
+         * close() instead of returning false. */
+        volatile boolean throwOnClosed;
+
+        void offer(StartResponse frame) {
+            items.offer(frame);
+        }
+
+        @Override
+        public boolean hasNext() {
+            Object item;
+            try {
+                item = items.take();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+            if (item == CLOSED) {
+                if (throwOnClosed) {
+                    throw new IllegalStateException("closed");
+                }
+                return false;
+            }
+            next = (StartResponse) item;
+            return true;
+        }
+
+        @Override
+        public StartResponse next() {
+            StartResponse frame = next;
+            next = null;
+            return frame;
+        }
+
+        @Override
+        public void close() {
+            closing.countDown();
+            CountDownLatch hold = holdClose;
+            if (hold != null) {
+                try {
+                    hold.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            items.offer(CLOSED);
+        }
+    }
+
+    private static CommandHandle handleOn(ScriptedStream stream, Runnable killAction) {
+        return new CommandHandle(42, stream, null, killAction, null, null, null, null, null,
+            "RunOptions.timeoutMs", null);
+    }
+
+    /** Runs waitForCompletion() on its own thread, parking it there until
+     * the handle finishes. */
+    private static Thread waiterOn(CommandHandle handle, AtomicReference<CommandResult> result,
+                                  AtomicReference<Exception> error) {
+        Thread waiter = new Thread(() -> {
+            try {
+                result.set(handle.waitForCompletion());
+            } catch (Exception e) {
+                error.set(e);
+            }
+        }, "waiter");
+        waiter.setDaemon(true);
+        waiter.start();
+        return waiter;
+    }
+
+    @Test(timeout = 15000)
+    public void successfulKillReleasesWaitersBlockedBeforeItOnASilentStream() throws Exception {
+        // A waiter parked on the stream before the kill, and a stream that
+        // never yields another frame after it (envd stalled or crashed, no
+        // overall timeout): the read thread stays parked and used to be the
+        // only one to release the waiters, so the pre-kill waiter hung while
+        // a post-kill wait returned the synthetic -1 at once. A settled kill
+        // releases the waiters itself.
+        ScriptedStream stream = new ScriptedStream();
+        stream.offer(startEvent(42));
+        AtomicBoolean killed = new AtomicBoolean();
+        CommandHandle handle = handleOn(stream, () -> killed.set(true));
+        AtomicReference<CommandResult> result = new AtomicReference<>();
+        AtomicReference<Exception> error = new AtomicReference<>();
+        Thread waiter = waiterOn(handle, result, error);
+        // The waiter is inside done.await() and the reader inside hasNext():
+        // nothing but the kill can release either.
+        awaitThreadInMethod(waiter, "waitForCompletion");
+        awaitReaderParkedInHasNext();
+
+        assertTrue("kill() must claim the handle", handle.kill());
+        waiter.join(5000);
+
+        assertNull("the pre-kill waiter must not fail on a successful kill, got: " + error.get(), error.get());
+        assertNotNull("the pre-kill waiter must be released by the kill", result.get());
+        assertEquals(-1, result.get().getExitCode());
+        assertTrue("the kill action must have run", killed.get());
+        assertEquals(-1, handle.waitForCompletion().getExitCode());
+        handle.close();
+    }
+
+    @Test(timeout = 15000)
+    public void killWithoutAKillActionThrowsInsteadOfClaimingCompletion() throws Exception {
+        // A handle from the public constructors may carry no kill action: no
+        // signal can be sent, so kill() must not claim completion and hand
+        // the waiters the synthetic -1 of a kill that never happened.
+        ScriptedStream stream = new ScriptedStream();
+        stream.offer(startEvent(42));
+        CommandHandle handle = handleOn(stream, null);
+        try {
+            handle.kill();
+            fail("kill() without a kill action must throw");
+        } catch (IllegalStateException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains("without a kill action"));
+        }
+        assertFalse("nothing may be claimed without a signal", handle.isCompleted());
+        handle.close();
+    }
+
+    @Test(timeout = 15000)
+    public void failedKillAfterTheReaderReleasedTheStreamFailsTheWait() throws Exception {
+        // The read thread breaks on the kill claim and releases the stream
+        // while the kill RPC is still in flight; the RPC then fails. The
+        // rollback must see that release — the claim's flag is written at
+        // loop-break time, under the state lock — and the blocked wait must
+        // report the failed kill, never the synthetic -1 of a kill that never
+        // reached the sandbox. Staged without a timing margin: the kill
+        // action waits until the reader entered close() (its release of the
+        // stream) before failing, and the reader's close() waits until kill()
+        // threw, which is after the rollback.
+        ScriptedStream stream = new ScriptedStream();
+        stream.offer(startEvent(42));
+        CountDownLatch rollbackDone = new CountDownLatch(1);
+        stream.holdClose = rollbackDone;
+        AtomicInteger attempts = new AtomicInteger();
+        CommandHandle handle = handleOn(stream, () -> {
+            if (attempts.incrementAndGet() > 1) {
+                return; // the retry succeeds
+            }
+            // Give the reader a frame to break on after the claim, then
+            // fail only once it released the stream on the claim.
+            stream.offer(stdoutData("post-kill"));
+            try {
+                stream.closing.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            throw new IllegalStateException("no signal was sent");
+        });
+        AtomicReference<CommandResult> result = new AtomicReference<>();
+        AtomicReference<Exception> error = new AtomicReference<>();
+        Thread waiter = waiterOn(handle, result, error);
+        awaitThreadInMethod(waiter, "waitForCompletion");
+        awaitReaderParkedInHasNext();
+
+        try {
+            handle.kill();
+            fail("expected the failed kill RPC to propagate");
+        } catch (IllegalStateException expected) {
+        }
+        // kill() rethrows only after the rollback: release the reader's
+        // close() now, so the order is forced.
+        rollbackDone.countDown();
+        waiter.join(5000);
+
+        assertNull("the wait must not report a kill that was not sent, got: " + result.get(), result.get());
+        assertTrue("the wait must report the failed kill, got: " + error.get(),
+            error.get() instanceof SandboxException);
+        assertTrue("expected the released-stream failure named, got: " + error.get().getMessage(),
+            error.get().getMessage().contains("released during a failed kill"));
+        assertFalse("the claim must be rolled back", handle.isCompleted());
+        assertTrue("the recorded failure is sticky", assertWaitThrows(handle).contains("released during a failed kill"));
+        // The stream is gone, so no result can be collected, but the kill
+        // itself can still be retried and delivered.
+        assertTrue("a retrying kill() must claim the handle", handle.kill());
+        assertTrue("the retrying kill must be delivered", assertWaitThrows(handle).contains("released during a failed kill"));
+    }
+
+    @Test(timeout = 15000)
+    public void readErrorAfterAKillSettledIsNotAFailure() throws Exception {
+        // The fast path of waitForCompletion() closes the output stream once
+        // the kill RPC settled while the read thread is still parked in it. A
+        // reader that re-enters the closed stream can hit okio's "closed"
+        // IllegalStateException — not an IOException hasNext() catches.
+        // That is the kill's release, not a failure: recording it would
+        // turn the synthetic result a waiter already got into a sticky
+        // exception on the next call.
+        ScriptedStream stream = new ScriptedStream();
+        stream.offer(startEvent(42));
+        stream.throwOnClosed = true;
+        CommandHandle handle = handleOn(stream, () -> { });
+        awaitReaderParkedInHasNext();
+
+        assertTrue(handle.kill());
+        assertEquals(-1, handle.waitForCompletion().getExitCode()); // closes the stream
+        // The reader processed the closed-stream error before the next call.
+        for (Thread thread : Thread.getAllStackTraces().keySet()) {
+            if (thread.getName().startsWith("command-output-")) {
+                thread.join(5000);
+            }
+        }
+        assertEquals("the result must replay after the reader hit the closed stream",
+            -1, handle.waitForCompletion().getExitCode());
+    }
+
+    @Test(timeout = 15000)
+    public void readErrorAfterDisconnectKeepsTheDisconnectedMessage() throws Exception {
+        // Same race on disconnect(): the read error of the closed stream
+        // must not replace the dedicated disconnected failure with the
+        // generic read error.
+        ScriptedStream stream = new ScriptedStream();
+        stream.offer(startEvent(42));
+        stream.throwOnClosed = true;
+        CommandHandle handle = handleOn(stream, () -> { });
+        awaitReaderParkedInHasNext();
+
+        handle.disconnect();
+        assertTrue("expected the dedicated disconnected failure, got: " + assertWaitThrows(handle),
+            assertWaitThrows(handle).contains("disconnected"));
     }
 
     // ------------------------------------------------------------------
@@ -1304,7 +1589,7 @@ public class CommandsTest {
         // PTY input is not stdin: both the unary send and the resize go to
         // the PTY, whatever the channel.
         try (MockEnvd envd = MockEnvd.start((server, exchange, path) ->
-            server.respond(exchange, endOfStreamFrame()))) {
+            server.respond(exchange, streamInputAck(), endOfStreamFrame()))) {
             Commands commands = commandsFor(envd, 60_000L);
             Pty pty = new Pty(commands);
             pty.sendInput(7, "ls\r".getBytes(StandardCharsets.UTF_8));
@@ -1326,7 +1611,7 @@ public class CommandsTest {
     @Test(timeout = 15000)
     public void ptyStreamInputUsesThePtyChannel() throws Exception {
         try (MockEnvd envd = MockEnvd.start((server, exchange, path) ->
-            server.respond(exchange, endOfStreamFrame()))) {
+            server.respond(exchange, streamInputAck(), endOfStreamFrame()))) {
             Commands commands = commandsFor(envd, 60_000L);
             CommandInputHandle input = new Pty(commands).streamInput(7);
             input.send("hi\r");
@@ -1347,9 +1632,11 @@ public class CommandsTest {
     public void streamInputSendsStartThenDataInSendOrder() throws Exception {
         // One long-lived request: a start frame, then one data frame per
         // send, in send order. The body only ends when close() ends the
-        // stream, and close() returns once the runtime acknowledged it.
+        // stream, and close() returns once the runtime acknowledged it —
+        // with the enveloped response of a client-streaming call (an empty
+        // message frame and the end-of-stream frame), as over the Go SDK.
         try (MockEnvd envd = MockEnvd.start((server, exchange, path) ->
-            server.respond(exchange, endOfStreamFrame()))) {
+            server.respond(exchange, streamInputAck(), endOfStreamFrame()))) {
             Commands commands = commandsFor(envd, 60_000L);
             CommandInputHandle input = commands.streamInput(42);
             input.send("first".getBytes(StandardCharsets.UTF_8));
@@ -1369,7 +1656,7 @@ public class CommandsTest {
     @Test(timeout = 15000)
     public void streamInputRejectsSendAfterClose() throws Exception {
         try (MockEnvd envd = MockEnvd.start((server, exchange, path) ->
-            server.respond(exchange, endOfStreamFrame()))) {
+            server.respond(exchange, streamInputAck(), endOfStreamFrame()))) {
             Commands commands = commandsFor(envd, 60_000L);
             CommandInputHandle input = commands.streamInput(42);
             input.send("only");
@@ -1390,6 +1677,11 @@ public class CommandsTest {
     public void streamInputReportsTheServerErrorFromClose() throws Exception {
         // A failure of the stream surfaces from close() (and from the next
         // send), carrying the server's message rather than a generic one.
+        // A handler error is not an HTTP error: connect-go answers 200 and
+        // puts it in the end-of-stream trailer frame as
+        // {"error":{"code","message"}} (checked against the handler's
+        // actual bytes) — the enveloped form every streaming RPC of the
+        // Connect protocol uses, client-streaming included.
         try (MockEnvd envd = MockEnvd.start((server, exchange, path) ->
             server.respond(exchange,
                 errorTrailerFrame("{\"error\":{\"code\":\"internal\",\"message\":\"envd input exploded\"}}")))) {
@@ -1403,6 +1695,43 @@ public class CommandsTest {
                 assertTrue("expected the extracted server message, got: " + e.getMessage(),
                     e.getMessage().contains("envd input exploded") && !e.getMessage().contains("\"error\""));
             }
+        }
+    }
+
+    @Test(timeout = 15000)
+    public void streamInputRejectionWithAConnectErrorBodyNamesTheCause() throws Exception {
+        // A non-2xx answer that never reached the handler (a proxy, a refused
+        // content type) can carry the Connect unary error JSON,
+        // {"code","message"} at the top level: the message is reported next
+        // to the status.
+        try (MockEnvd envd = MockEnvd.start((server, exchange, path) ->
+            server.respondStatus(exchange, 503, "application/json",
+                "{\"code\":\"unavailable\",\"message\":\"envd is draining\"}"
+                    .getBytes(StandardCharsets.UTF_8)))) {
+            Commands commands = commandsFor(envd, 60_000L);
+            CommandInputHandle input = commands.streamInput(42);
+            String failure = assertInputCloseThrows(input);
+            assertTrue("expected the server message and the status, got: " + failure,
+                failure.contains("envd is draining") && failure.contains("503")
+                    && !failure.contains("\"code\""));
+        }
+    }
+
+    @Test(timeout = 15000)
+    public void streamInputErrorWithoutAJsonBodyReportsTheStatus() throws Exception {
+        // A non-2xx answer without a Connect JSON error body (another content
+        // type) still fails the stream, with the status as the message.
+        try (MockEnvd envd = MockEnvd.start((server, exchange, path) ->
+            server.respondStatus(exchange, 503, "text/plain",
+                "overloaded".getBytes(StandardCharsets.UTF_8)))) {
+            Commands commands = commandsFor(envd, 60_000L);
+            CommandInputHandle input = commands.streamInput(42);
+            String failure = assertInputCloseThrows(input);
+            assertTrue("expected the HTTP failure to surface, got: " + failure,
+                failure.contains("503"));
+            assertFalse("a body that is not a Connect error document must not be quoted as the server message, got: "
+                        + failure,
+                    failure.contains("overloaded"));
         }
     }
 

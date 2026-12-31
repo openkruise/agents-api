@@ -8,6 +8,7 @@ import io.openkruise.agents.client.runtime.envd.filesystem.EventType;
 import io.openkruise.agents.client.runtime.envd.filesystem.FilesystemEvent;
 import io.openkruise.agents.client.runtime.envd.filesystem.WatchDirResponse;
 import io.openkruise.agents.client.runtime.exceptions.SandboxException;
+import io.openkruise.agents.client.runtime.utils.MessageStream;
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
@@ -23,6 +24,8 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
@@ -422,6 +425,54 @@ public class FilesystemTest {
             assertTrue(exited.await(5, TimeUnit.SECONDS));
             assertNull("a stopped watch ends cleanly, got: " + exit.get(), exit.get());
         }
+    }
+
+    @Test(timeout = 15000)
+    public void stopRacingTheReaderEndsTheWatchCleanly() {
+        // stop() while the read thread is outside the stream read (here:
+        // dispatching an onEvent callback): the reader then re-enters a
+        // closed source and gets okio's "closed" IllegalStateException — not
+        // an IOException hasNext() would catch. That is the clean end
+        // stop() asks for, so onExit still reports null. Staged with a
+        // stream of the test's choosing, since the real reader's closed
+        // flags are plain fields and the order is not reproducible over a
+        // socket.
+        final AtomicBoolean throwOnClosed = new AtomicBoolean();
+        MessageStream<WatchDirResponse> stream = new MessageStream<WatchDirResponse>() {
+            private final java.util.Iterator<WatchDirResponse> frames =
+                java.util.Collections.singletonList(watchEvent("a.txt", EventType.EVENT_TYPE_CREATE)).iterator();
+
+            @Override
+            public boolean hasNext() {
+                if (throwOnClosed.get()) {
+                    throw new IllegalStateException("closed");
+                }
+                return frames.hasNext();
+            }
+
+            @Override
+            public WatchDirResponse next() {
+                return frames.next();
+            }
+
+            @Override
+            public void close() {
+                throwOnClosed.set(true);
+            }
+        };
+        Filesystem fs = new Filesystem("sbx-test", new RuntimeConfig.Builder().runtimeUrl("http://127.0.0.1:1").build(),
+            new okhttp3.OkHttpClient(), new okhttp3.OkHttpClient());
+        final WatchHandle handle = new WatchHandle(stream, null);
+        final AtomicInteger onExitCalls = new AtomicInteger();
+        final AtomicReference<SandboxException> exit = new AtomicReference<>();
+        fs.readWatchStream(handle, stream, null, "/home/user", new Filesystem.WatchOptions()
+            .onEvent(e -> handle.stop()) // stops while the reader is dispatching
+            .onExit(e -> { exit.set(e); onExitCalls.incrementAndGet(); }), 0L);
+
+        assertTrue(handle.isStopped());
+        assertNull("a stopped watch ends cleanly whatever the reader hits afterwards, got: " + exit.get(),
+            exit.get());
+        assertEquals("onExit must have reported exactly once", 1, onExitCalls.get());
     }
 
     @Test(timeout = 15000)

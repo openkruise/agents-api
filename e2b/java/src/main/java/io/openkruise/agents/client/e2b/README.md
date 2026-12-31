@@ -129,7 +129,7 @@ Sandbox sandbox=api.create("code-interpreter");
 | `getSandboxURL()`    | Sandbox envd URL                               |
 | `getConfig()`        | Connection config                              |
 | `getRuntimeClient()` | Underlying `RuntimeClient`                     |
-| `createSnapshot(String name)` / `createSnapshot()` | Create a snapshot of this sandbox (`SnapshotInfo`) |
+| `createSnapshot(String name)` | Create a snapshot of this sandbox (`SnapshotInfo`); the no-name overload exists on `SandboxApi` only |
 | `listSnapshots()`    | List the snapshots of this sandbox (`SnapshotListResult`) |
 | `listSnapshots(String nextToken, Integer limit)` | One page of the snapshots of this sandbox; `nextToken` is the cursor of the next page, `limit` the page size (at most 100) |
 | `close()`            | Close connection (supports try-with-resources) |
@@ -143,9 +143,15 @@ to start a new sandbox from it — the counterpart of the official `sandbox.crea
 SnapshotInfo snapshot=api.createSnapshot(sandboxID,"my-snapshot");
     String snapshotID=snapshot.getSnapshotID();
 
-    // List the snapshots of a sandbox. nextToken is the cursor of the next page, empty when there is none.
-    SnapshotListResult page=api.listSnapshots(sandboxID);
-    SnapshotListResult next=api.listSnapshots(sandboxID,page.getNextToken(),10);
+    // List the snapshots of a sandbox page by page. getNextToken() is the cursor of the next page, empty when there is none.
+    String nextToken=null;
+    while (true) {
+        SnapshotListResult page=api.listSnapshots(sandboxID,nextToken,10);
+        nextToken=page.getNextToken();
+        if (nextToken.isEmpty()) {
+            break;
+        }
+    }
 
     // Start a new sandbox from the snapshot
     Sandbox restored=api.create(snapshotID);
@@ -157,7 +163,8 @@ SnapshotInfo snapshot=api.createSnapshot(sandboxID,"my-snapshot");
 `SnapshotInfo` carries `getSnapshotID()` and `getNames()`; `SnapshotListResult` carries `getSnapshots()`
 (`List<SnapshotInfo>`) and `getNextToken()`. On a `Sandbox`, `sandbox.createSnapshot(name)`,
 `sandbox.listSnapshots()` and `sandbox.listSnapshots(nextToken, limit)` are always scoped to that sandbox. The
-management API returns at most 100 snapshots per page; pass `getNextToken()` as `nextToken` to read the next page.
+management API returns at most 100 snapshots per page; pass `getNextToken()` as `nextToken` to read the next page. A blank
+`nextToken` and a `limit` of zero or less are left out of the request like `null` ones (the first page and the server default).
 
 - Only the name of the snapshot is accepted; the official `mode` option is not supported. Kruise Agents does not use
   the name, though: a snapshot is identified by its ID only, and `getNames()` returns an empty list.
@@ -278,7 +285,7 @@ Returned by `runBackground()` / `connect()`, implements `AutoCloseable`:
 | `getPid()`            | Returns process PID                             |
 | `isCompleted()`       | Whether the process has completed               |
 | `waitForCompletion()` | Block until completion, returns `CommandResult`; throws `CommandExitException` (carrying the result) when the exit code is non-zero, `SandboxException` on a truncated stream |
-| `kill()`              | Kill the process; throws `IllegalStateException` when envd reports it is already gone (no signal sent, the completion claim is rolled back) |
+| `kill()`              | Kill the process; throws `IllegalStateException` when envd reports it is already gone (no signal sent, the completion claim is rolled back), or when the handle was created without a kill action (nothing is claimed) |
 | `disconnect()`        | Stop reading output without killing the process; a blocked `waitForCompletion()` fails with an exception |
 | `close()`             | Close stream and underlying resources           |
 
@@ -344,7 +351,7 @@ Lifecycle notes:
 - `disconnect()`, a timeout, or a dropped connection only cut the output stream — the process keeps running in the sandbox. Killing is always an explicit operation (`CommandHandle.kill()` / `Commands.kill(pid)`).
 - `waitForCompletion()` releases the output stream when it returns — on completion and on error alike; `disconnect()` is only needed to stop reading before the command ends.
 - A non-zero exit code makes `run()` / `waitForCompletion()` throw `CommandExitException` carrying the exit code, stdout/stderr and the end-event error.
-- After a successful `kill()`, a subsequent `waitForCompletion()` returns the synthetic exit code -1 (envd itself also reports -1 for a SIGKILL).
+- After a successful `kill()`, a subsequent `waitForCompletion()` returns the synthetic exit code -1 (envd itself also reports -1 for a SIGKILL). The kill does not close the output stream: when envd stays silent after it, the handle's read thread keeps the stream (and its connection) until the handle is closed — close the handle (for example with try-with-resources) to release it.
 - Streaming stdout/stderr is delivered only to the connection that started the command; a reconnect receives no historical output. Redirect the command's output to a file and read it back with `sandbox.files.readText` after reconnecting.
 - To reconnect from a new client process, the sandboxID and pid must be persisted outside the process (file/DB); without them the command cannot be attached to again.
 
@@ -868,7 +875,7 @@ What Kruise Agents does not support behaves as follows there (against the E2B cl
 
 | Official SDK                                                    | On Kruise Agents                                                                                                    |
 |-----------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|
-| `secure` (`NewSandbox.secure`)                                   | Ignored: the field is used neither by Kruise Agents nor by the E2B API                                               |
+| `secure` (`NewSandbox.secure`)                                   | Ignored: Kruise Agents ignores the field                                               |
 | `mcp` (`NewSandbox.mcp`)                                        | No effect                                                                                                            |
 | `network.allowPublicTraffic` (`SandboxNetworkConfig`)            | No effect                                                                                                            |
 | `network.maskRequestHost` (`SandboxNetworkConfig`)              | Rejected with 400 as soon as it is set                                                                               |

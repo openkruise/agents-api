@@ -881,6 +881,13 @@ func demonstrateSnapshots(ctx context.Context, sb *sandbox.Sandbox, api *sandbox
 	}
 
 	// [3] Restore: create a sandbox with the snapshot ID as the template ID.
+	// Whether the restored sandbox carries the files written before the
+	// snapshot is a server-side setting: the sandbox controller passes the
+	// snapshot ID to the runtime through a pod annotation only when it is
+	// started with --checkpoint-id-annotation-key <key>. Without that flag the
+	// restored sandbox starts from the template image and the marker file is
+	// missing. The E2B API does not report the flag, so the SDK cannot check
+	// it beforehand; the read below is the only signal.
 	fmt.Println("\n[3] Restoring the snapshot (sandbox created with the snapshot ID as template)...")
 	restored, err := sandbox.Create(ctx, snap.SnapshotID,
 		sandbox.WithConfig(configOpts...),
@@ -894,6 +901,7 @@ func demonstrateSnapshots(ctx context.Context, sb *sandbox.Sandbox, api *sandbox
 		switch {
 		case err != nil:
 			fmt.Printf("    Error reading %s in the restored sandbox: %v\n", markerPath, err)
+			fmt.Println("    Hint: when the file is missing, the server most likely does not restore the filesystem; check whether the sandbox controller runs with --checkpoint-id-annotation-key <key>")
 		case strings.TrimSpace(content) == marker:
 			fmt.Printf("    PASS: %s holds %q in the restored sandbox\n", markerPath, marker)
 		default:
@@ -1014,8 +1022,10 @@ func demonstrateTemplates(ctx context.Context, configOpts []sandbox.ConnectionCo
 func demonstrateNetworkUpdate(ctx context.Context, sb *sandbox.Sandbox) {
 	// [1] Replace the egress configuration as a whole: the fields that are not
 	// given are cleared, so the allow list of the creation is gone after the
-	// call. Kruise Agents ignores allow_internet_access. A sandbox that cannot
-	// be updated answers 409.
+	// call. allowOut and denyOut apply to every sandbox; allowInternetAccess
+	// only to a sandbox created with the network-policy annotation (see
+	// "Differences with the official E2B SDK on Kruise Agents" in
+	// e2b/README.md). A sandbox that cannot be updated answers 409.
 	fmt.Println("\n[1] Denying a destination range (Sandbox.UpdateNetwork)...")
 	err := sb.UpdateNetwork(ctx, sandbox.SandboxNetworkUpdate{
 		DenyOut: []string{"203.0.113.0/24"},

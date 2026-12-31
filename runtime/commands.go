@@ -333,7 +333,7 @@ func (c *Commands) Start(ctx context.Context, cmd string, opts ...RunOpts) (*Com
 		killed, _ := c.Kill(context.WithoutCancel(ctx), pid)
 		return killed
 	}
-	return newStartCommandHandle(pid, stream, handleKill, cancelStream, overall,
+	return newStartCommandHandle(pid, stream, handleKill, cancelStream, overall, ctx,
 		commandCallbacks{stdout: opt.OnStdout, stderr: opt.OnStderr}), nil
 }
 
@@ -419,6 +419,13 @@ func (c *Commands) openEventStream(
 			return nil, fmt.Errorf("timed out after %s waiting for the %s (%s; the process may still be running in the sandbox)", requestTimeout, event, requestTimeoutSource)
 		}
 		if err := overall.err(); err != nil {
+			return nil, err
+		}
+		// Same attribution as finish() once the start event arrived: a stream
+		// closed by envd because the caller's deadline passed (it learns the
+		// deadline through Connect-Timeout-Ms) is reported as the caller's, not
+		// as a failed start event.
+		if err := callerEnded(ctx); err != nil {
 			return nil, err
 		}
 		return nil, err
@@ -564,7 +571,7 @@ func (c *Commands) ConnectToProcess(ctx context.Context, pid uint32, opts ...Con
 		killed, _ := c.Kill(context.WithoutCancel(ctx), actualPid)
 		return killed
 	}
-	return newConnectCommandHandle(actualPid, stream, handleKill, cancelStream, overall,
+	return newConnectCommandHandle(actualPid, stream, handleKill, cancelStream, overall, ctx,
 		commandCallbacks{stdout: opt.OnStdout, stderr: opt.OnStderr}), nil
 }
 

@@ -108,6 +108,11 @@ type CommandHandle struct {
 	connectStream *connect.ServerStreamForClient[process.ConnectResponse]
 	// overall is the per-call limit on the whole stream, nil-able.
 	overall *overallTimeout
+	// callerCtx is the context Start / ConnectToProcess / the PTY calls were
+	// made with, nil for handles built by the exported constructors. It lets
+	// finish tell the caller's own deadline or cancellation from a stream that
+	// ended without an end event, whichever reached the stream first.
+	callerCtx context.Context
 	// cancelStream releases the child context the output stream (Start or
 	// Connect) runs on. It is invoked when the read goroutine leaves the
 	// stream and by Disconnect. Nil for handles constructed directly
@@ -137,6 +142,7 @@ func newCommandHandle(
 	handleKill func() bool,
 	cancelStream func(),
 	overall *overallTimeout,
+	callerCtx context.Context,
 	callbacks commandCallbacks,
 ) *CommandHandle {
 	return &CommandHandle{
@@ -144,6 +150,7 @@ func newCommandHandle(
 		handleKill:   handleKill,
 		callbacks:    callbacks,
 		overall:      overall,
+		callerCtx:    callerCtx,
 		cancelStream: cancelStream,
 		done:         make(chan struct{}),
 	}
@@ -161,9 +168,10 @@ func newStartCommandHandle(
 	handleKill func() bool,
 	cancelStream func(),
 	overall *overallTimeout,
+	callerCtx context.Context,
 	callbacks commandCallbacks,
 ) *CommandHandle {
-	h := newCommandHandle(pid, handleKill, cancelStream, overall, callbacks)
+	h := newCommandHandle(pid, handleKill, cancelStream, overall, callerCtx, callbacks)
 	h.startStream = stream
 	h.start()
 	return h
@@ -176,9 +184,10 @@ func newConnectCommandHandle(
 	handleKill func() bool,
 	cancelStream func(),
 	overall *overallTimeout,
+	callerCtx context.Context,
 	callbacks commandCallbacks,
 ) *CommandHandle {
-	h := newCommandHandle(pid, handleKill, cancelStream, overall, callbacks)
+	h := newCommandHandle(pid, handleKill, cancelStream, overall, callerCtx, callbacks)
 	h.connectStream = stream
 	h.start()
 	return h
@@ -194,17 +203,20 @@ func NewCommandHandle(
 	handleKill func() bool,
 	cancelStream func(),
 ) *CommandHandle {
-	return newStartCommandHandle(pid, stream, handleKill, cancelStream, nil, commandCallbacks{})
+	return newStartCommandHandle(pid, stream, handleKill, cancelStream, nil, nil, commandCallbacks{})
 }
 
 // NewCommandHandleFromConnect creates a CommandHandle from a Connect stream
-// and starts reading it.
+// and starts reading it. cancelStream releases the child context behind the
+// stream; it is invoked when the handle is finished with (stream end or
+// Disconnect) and must interrupt the stream for Disconnect to stop an idle one.
 func NewCommandHandleFromConnect(
 	pid uint32,
 	stream *connect.ServerStreamForClient[process.ConnectResponse],
 	handleKill func() bool,
+	cancelStream func(),
 ) *CommandHandle {
-	return newConnectCommandHandle(pid, stream, handleKill, nil, nil, commandCallbacks{})
+	return newConnectCommandHandle(pid, stream, handleKill, cancelStream, nil, nil, commandCallbacks{})
 }
 
 // Pid returns the process ID of the command.
@@ -214,15 +226,16 @@ func (h *CommandHandle) Pid() uint32 {
 
 // Wait waits for the command to finish and returns the result. It may be
 // called more than once and returns the same result or error each time; the
-// output callbacks keep firing independently of it.
+// output callbacks keep firing independently of it. Once the end event has
+// been received the command is finished: Wait returns its result even when the
+// stream was cut between the end event and its close (a late Disconnect or
+// Timeout does not undo a completed command).
 // If the command exits with a non-zero exit code, a CommandExitError is returned.
 func (h *CommandHandle) Wait() (*CommandResult, error) {
 	<-h.done
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	// A stream failure wins over a result: the official E2B SDKs likewise
-	// let the iteration error take priority over any result.
 	if h.err != nil {
 		return nil, h.err
 	}
@@ -244,7 +257,10 @@ func (h *CommandHandle) Wait() (*CommandResult, error) {
 }
 
 // IsCompleted reports whether the command has finished, i.e. its end event
-// has been received. It stays false when the stream was cut without one
+// has been received and the stream has closed since. Between the end event
+// and the stream's close it still reports false, while Wait, once the
+// stream closes, returns the result. It stays false when the stream was cut
+// without an end event
 // (Disconnect, timeout or failure) — the process may still be running in the
 // sandbox, so Kill remains usable — and it does not wait: call Wait to block
 // until the command finishes.
@@ -312,29 +328,56 @@ func (h *CommandHandle) streamError() error {
 }
 
 // finish records how the stream ended. It runs on the read goroutine; nothing
-// writes the state after it returns. The command is finished only when its end
-// event arrived and the stream closed cleanly. Otherwise Wait reports a
-// failure: a disconnect first — tearing the stream down is what Disconnect
-// asks for —, then the overall timeout when it was what cut the stream, then
-// the stream error itself. A stream closed without an end event and without an
-// error is reported as such.
+// writes the state after it returns. The command is finished as soon as its end
+// event arrived, whatever happened to the stream afterwards. Otherwise Wait
+// reports a failure: a disconnect first — tearing the stream down is what
+// Disconnect asks for —, then the overall timeout when it was what cut the
+// stream (whatever the stream reports), then the caller's own context ending
+// (reported alike whether it reached the stream as an error or only closed
+// it, and whatever the stream reports meanwhile), then the stream error
+// itself. A stream closed without an end event and without any of these is
+// reported as such.
 func (h *CommandHandle) finish(streamErr error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	callerErr := h.callerEnded()
 	switch {
-	case streamErr == nil && h.result != nil:
+	case h.result != nil:
 		// The command finished.
 	case h.disconnected.Load():
 		h.err = errCommandDisconnected
+	case h.overall.err() != nil:
+		h.err = h.overall.err()
+	case callerErr != nil:
+		h.err = fmt.Errorf("stream error: %w", callerErr)
 	case streamErr != nil:
-		if err := h.overall.err(); err != nil {
-			h.err = err
-		} else {
-			h.err = fmt.Errorf("stream error: %w", streamErr)
-		}
+		h.err = fmt.Errorf("stream error: %w", streamErr)
 	default:
 		h.err = errors.New("command ended without an end event")
 	}
+}
+
+// callerEnded reports whether the caller's own context is over.
+func (h *CommandHandle) callerEnded() error {
+	return callerEnded(h.callerCtx)
+}
+
+// callerEnded returns the error of ctx when it is over, nil otherwise.
+// Err() alone is not enough: envd learns the caller's deadline
+// through the Connect-Timeout-Ms header and may close the stream cleanly
+// before the context's own timer goroutine has set Err(), so a deadline that
+// passed on the wall clock counts as expired too.
+func callerEnded(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // processEvent accumulates one event's output and records its end event.
@@ -396,9 +439,11 @@ func (h *CommandHandle) deliverPty(out []byte) {
 // You can reconnect using Commands.ConnectToProcess.
 //
 // The command keeps running in the sandbox and a blocked Wait fails with an
-// error. Output that arrives after Disconnect is not dispatched; a callback
-// that has already started may still run to completion. The stream itself is
-// released by the read goroutine.
+// error — unless the end event was already received, in which case Wait
+// returns the result (see Wait). Output that arrives after Disconnect is not
+// dispatched to the callbacks (a callback that has already started may still
+// run to completion); a chunk already in flight may still be accumulated.
+// The stream itself is released by the read goroutine.
 func (h *CommandHandle) Disconnect() {
 	h.disconnected.Store(true)
 	h.cancel()

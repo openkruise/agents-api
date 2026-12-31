@@ -127,7 +127,7 @@ func (p *Pty) Create(ctx context.Context, opts PtyCreateOpts) (*CommandHandle, e
 		return nil, err
 	}
 
-	return newStartCommandHandle(pid, stream, p.handleKill(ctx, pid), cancelStream, overall,
+	return newStartCommandHandle(pid, stream, p.handleKill(ctx, pid), cancelStream, overall, ctx,
 		commandCallbacks{pty: opts.OnData}), nil
 }
 
@@ -179,7 +179,7 @@ func (p *Pty) Connect(ctx context.Context, pid uint32, opts ...PtyConnectOpts) (
 	}
 
 	actualPid := startEvent.GetEvent().GetStart().GetPid()
-	return newConnectCommandHandle(actualPid, stream, p.handleKill(ctx, actualPid), cancelStream, overall,
+	return newConnectCommandHandle(actualPid, stream, p.handleKill(ctx, actualPid), cancelStream, overall, ctx,
 		commandCallbacks{pty: opt.OnData}), nil
 }
 

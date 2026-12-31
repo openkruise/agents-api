@@ -169,7 +169,7 @@ e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
 | `WithNetwork(*api.SandboxNetworkConfig)` | 网络配置（`allowPublicTraffic`、`allowOut`、`denyOut`、`maskRequestHost`） |
 | `WithMcp(map)`                        | MCP 配置。在 Kruise Agents 上不生效                       |
 | `WithVolumeMounts([]api.SandboxVolumeMount)` | 将 volume 挂载到 sandbox，见 [Volume（VolumeApi / Volume）](#volumevolumeapi--volume) |
-| `WithSecure(bool)`                     | **已废弃，无任何作用**：Kruise Agents 与 E2B API 都不使用该字段。保留它只为让已有调用方仍能编译 |
+| `WithSecure(bool)`                     | **已废弃，空操作**：Kruise Agents 忽略该字段，该选项也不再设置它。保留它只为让已有调用方仍能编译；需要在线上携带该字段时用 `CreateSandboxOpts.Secure` |
 
 ### Sandbox 实例方法
 
@@ -333,7 +333,7 @@ err = api.UpdateNetwork(ctx, sandboxID, e2b.SandboxNetworkUpdate{
 })
 ```
 
-出网配置被整份替换：没有给出的字段在服务端被清空。`Rules` 为 nil 时保留已有的规则，为空 map 时清空规则。
+出网配置被整份替换：没有给出的字段（包括 `Rules`）在服务端被清空；nil 与空 map 是同一个请求，已有的规则只能通过重新发送来保留。
 Kruise Agents 在 sandbox 仍在创建中时返回 409，在 sandbox 不存在或处于不允许更新的状态时返回 404，
 配置无效时返回 400。
 
@@ -548,7 +548,7 @@ OnStderr       func (string) // stderr 回调，每到达一块就调用一次
 |----------------------------------------------------|---------------------------------------|
 | `Pid() uint32`                                     | 返回进程 PID                              |
 | `Wait() (*CommandResult, error)`                   | 阻塞直到输出流结束；非 0 退出码会附带 `*CommandExitError`。可多次调用 |
-| `IsCompleted() bool`                                | 是否已收到结束事件；不会阻塞                     |
+| `IsCompleted() bool`                                | 是否已收到结束事件且输出流已随之关闭；不会阻塞 |
 | `Disconnect()`                                     | 断开订阅但**不杀进程**                         |
 | `Kill() bool`                                      | 杀掉进程（SIGKILL）                            |
 
@@ -777,7 +777,7 @@ io.Copy(os.Stdout, rc)
 
 | 官方 SDK                                                    | 在 Kruise Agents 上的表现                                                                                      |
 |-------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------|
-| `secure`（`WithSecure`，已废弃）                                 | 被忽略：Kruise Agents 与 E2B API 都不使用该字段                                                                     |
+| `secure`（`WithSecure`，已废弃）                                 | 被忽略：Kruise Agents 忽略该字段；`WithSecure` 不再发送它                                                                     |
 | `mcp`（`WithMcp`）                                            | 不生效                                                                                                          |
 | `network.allowPublicTraffic`（`WithNetwork`）                 | 不生效                                                                                                          |
 | `network.maskRequestHost`（`WithNetwork`）                    | 一旦设置，请求即返回 400                                                                                             |

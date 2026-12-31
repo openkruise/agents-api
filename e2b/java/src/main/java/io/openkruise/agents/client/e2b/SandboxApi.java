@@ -202,8 +202,10 @@ public class SandboxApi {
      * Lists the snapshots that were created from a sandbox, with pagination support.
      *
      * @param sandboxID ID of the sandbox the snapshots were created from
-     * @param nextToken cursor to start the list from, or null for the first page
-     * @param limit maximum number of items to return per page, or null for the server default
+     * @param nextToken cursor to start the list from, or null (or blank, like
+     *              the cursor of an exhausted list) for the first page
+     * @param limit  maximum number of items to return per page (at most 100),
+     *              or null (or zero or less) for the server default
      * @throws ApiException as the management API reports it. Kruise Agents answers
      *         200 with an empty list for a sandbox that has no snapshots or does
      *         not exist, so that case is not reported as
@@ -211,6 +213,16 @@ public class SandboxApi {
      */
     public SnapshotListResult listSnapshots(String sandboxID, String nextToken, Integer limit)
         throws ApiException {
+        // A blank cursor and a non-positive page size are left out like null
+        // ones, like the Go SDK does. Kruise Agents treats an empty cursor as
+        // no cursor, so sending "nextToken=" for the last page of a list
+        // would quietly read the first page again.
+        if (nextToken != null && nextToken.trim().isEmpty()) {
+            nextToken = null;
+        }
+        if (limit != null && limit <= 0) {
+            limit = null;
+        }
         ApiResponse<List<io.openkruise.agents.client.e2b.api.models.SnapshotInfo>> response =
             snapshotsApi().snapshotsGetWithHttpInfo(sandboxID, limit, nextToken);
 

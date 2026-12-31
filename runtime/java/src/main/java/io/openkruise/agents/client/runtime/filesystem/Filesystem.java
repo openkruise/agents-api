@@ -6,6 +6,7 @@ import io.openkruise.agents.client.runtime.RuntimeConfig;
 import io.openkruise.agents.client.runtime.envd.filesystem.*;
 import io.openkruise.agents.client.runtime.exceptions.SandboxException;
 import io.openkruise.agents.client.runtime.utils.ConnectStreamReader;
+import io.openkruise.agents.client.runtime.utils.MessageStream;
 import okhttp3.Call;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -741,9 +742,10 @@ public class Filesystem {
     /** Dispatches the watch events until the stream ends, then reports how
      * it ended to the options' onExit — with null after WatchHandle.stop or
      * a clean end of the stream, else with the error that ended it. It is
-     * the only reader of the stream. */
-    private void readWatchStream(WatchHandle handle, ConnectStreamReader<WatchDirResponse> streamReader,
-                                 Call call, String path, WatchOptions options, long timeoutMs) {
+     * the only reader of the stream. Package-private so the stop race can
+     * be staged with a stream of the test's choosing. */
+    void readWatchStream(WatchHandle handle, MessageStream<WatchDirResponse> streamReader,
+                         Call call, String path, WatchOptions options, long timeoutMs) {
         SandboxException exit = null;
         try {
             while (streamReader.hasNext()) {
@@ -762,9 +764,21 @@ public class Filesystem {
                 options.getOnEvent().accept(new WatchHandle.FilesystemEvent(fsEvent.getName(), eventType));
             }
         } catch (Exception e) {
-            exit = new SandboxException("Error while reading the directory events", e);
+            // A read error after stop() is the clean end stop() asks for, not
+            // a failure: stop() closes the reader, and a read thread that was
+            // outside read() at that moment (e.g. dispatching an onEvent
+            // callback) can re-enter a closed okio source and get its
+            // "closed" IllegalStateException — which hasNext() does not
+            // catch. Checked here like in the finally branch below.
+            if (!handle.isStopped()) {
+                exit = new SandboxException("Error while reading the directory events", e);
+            }
         } finally {
-            streamReader.close();
+            try {
+                streamReader.close();
+            } catch (IOException ignored) {
+                // Resource cleanup of a stream that already ended.
+            }
             if (exit == null && !handle.isStopped()) {
                 IOException lastError = streamReader.getLastError();
                 String trailerError = streamReader.getTrailerError();

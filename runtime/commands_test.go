@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/openkruise/agents-api/runtime/envd/process"
 	"github.com/openkruise/agents-api/runtime/envd/process/processconnect"
 	"google.golang.org/protobuf/proto"
@@ -726,5 +727,42 @@ func TestStartCallerDeadlineNotAttributedToOverallTimeout(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "context deadline exceeded") {
 		t.Errorf("Start() error = %v, want the caller's context deadline error", err)
+	}
+}
+
+// deadlinePassedOnTheClock is a caller context whose deadline is over on
+// the wall clock while its timer goroutine has not set Err() yet — the
+// window in which envd, having learnt the deadline through
+// Connect-Timeout-Ms, may already have closed the stream.
+type deadlinePassedOnTheClock struct{ context.Context }
+
+func (deadlinePassedOnTheClock) Deadline() (time.Time, bool) {
+	return time.Now().Add(-time.Second), true
+}
+
+func (deadlinePassedOnTheClock) Err() error { return nil }
+
+// TestStartCallerDeadlineOnTheClockReportedBeforeStartEvent pins the
+// attribution before the start event: when the server closes the stream
+// without one (Connect-Timeout-Ms) and the caller's deadline is over on the
+// wall clock, Start reports the caller's deadline, not a failed start event
+// — the same attribution as finish() applies after the start event.
+func TestStartCallerDeadlineOnTheClockReportedBeforeStartEvent(t *testing.T) {
+	fake := &fakeProcess{}
+	fake.start = func(ctx context.Context, req *connect.Request[process.StartRequest], stream *connect.ServerStream[process.StartResponse]) error {
+		// Headers and end-of-stream, no start event.
+		return nil
+	}
+	commands := newFakeProcessServer(t, fake)
+
+	_, err := commands.Start(deadlinePassedOnTheClock{context.Background()}, "sleep 100")
+	if err == nil {
+		t.Fatal("Start() should fail when the stream ends without a start event")
+	}
+	if !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Errorf("Start() error = %v, want the caller's context deadline error", err)
+	}
+	if strings.Contains(err.Error(), "start event") {
+		t.Errorf("Start() error = %v, want the caller's deadline attributed, not a missing start event", err)
 	}
 }

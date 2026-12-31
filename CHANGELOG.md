@@ -23,8 +23,10 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
     each time.
   - `Wait` returns no result when the stream was cut before the end event —
     after `Disconnect`, when the per-call `Timeout` fired, or on a stream
-    error. `CommandHandle.IsCompleted()` tells a finished command from a cut
-    stream.
+    error. Once the end event has been received the command is finished:
+    a `Disconnect` or `Timeout` landing between the end event and the
+    stream's close does not discard the result. `CommandHandle.IsCompleted()`
+    tells a finished command from a cut stream.
 - **Go — `runtime.RunOpts.Background` field removed** (`runtime/commands.go`).
   The field was declared but never read by `Start`/`Run`/`Wait` — a no-op
   documented as "reserved". Foreground/background behavior is expressed by
@@ -57,14 +59,14 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   non-zero exit as well. Consumers reading the exit code from the
   returned result — including from `run()` — must catch the exception
   instead.
-- **Go — `runtime.NewCommandHandle` gains a `cancelStream func()`
-  parameter** (`runtime/command_handle.go`). The exported constructor went
-  from three to four parameters so the handle can release the child
-  context the output stream runs on when `Wait` completes or
-  `Disconnect` is called. Source-level break for external callers
-  constructing handles directly; the supported path —
-  `Commands.Start` / `Commands.ConnectToProcess` — is unaffected, and
-  `NewCommandHandleFromConnect` keeps its signature.
+- **Go — `runtime.NewCommandHandle` and `runtime.NewCommandHandleFromConnect`
+  gain a `cancelStream func()` parameter** (`runtime/command_handle.go`). The
+  exported constructors went from three to four parameters so the handle can
+  release the child context the output stream runs on when `Wait` completes or
+  `Disconnect` is called; without it `Disconnect` could not stop an idle
+  stream. Source-level break for external callers constructing handles
+  directly; the supported path — `Commands.Start` / `Commands.ConnectToProcess`
+  — is unaffected.
 - **Go — volume error messages changed** (`e2b/volume.go`). Relative to
   `v0.7.0-alpha2`, the 401, 429 and 503 messages of the volume control plane
   start with the status code and end with a period
@@ -181,8 +183,9 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
 - `SandboxApi.UpdateNetwork(ctx, sandboxID, SandboxNetworkUpdate)` and
   `Sandbox.UpdateNetwork(ctx, network)`, the counterpart of `update_network`
   in the official E2B Python SDK 2.68.0. The configuration replaces the whole
-  egress configuration: the fields that are left out are cleared, a nil
-  `Rules` map keeps the existing rules and an empty one clears them. The
+  egress configuration: every field that is left out is cleared, `Rules`
+  included — a nil and an empty map are the same request (`omitempty` drops
+  both), so the existing rules can only be kept by sending them again. The
   generated client has no method for this endpoint, so the request is sent
   directly, like the template reads. A missing sandbox is reported as
   `sandbox <id> not found`; other failures carry the status and the message
@@ -253,9 +256,12 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
     `SandboxApi.listSnapshots(sandboxID[, nextToken, limit])` (paged, returns
     `SnapshotListResult` with `getSnapshots()` and `getNextToken()`) and
     `SandboxApi.deleteSnapshot`;
-    `Sandbox.listSnapshots()` and `Sandbox.listSnapshots(nextToken, limit)`
+    `Sandbox.createSnapshot(name)`, `Sandbox.listSnapshots()` and
+    `Sandbox.listSnapshots(nextToken, limit)`
     (always scoped to that sandbox; the management API returns at most 100
-    snapshots per page, `nextToken` is the cursor of the next page; the
+    snapshots per page, `nextToken` is the cursor of the next page, and a
+    blank `nextToken` or a `limit` of zero or less is left out of the request
+    like `null`, like the Go SDK; the
     official `name` filter is not supported, as Kruise Agents does not filter
     snapshots by name. A sandbox without snapshots, or one that does not
     exist, gives an empty list: Kruise Agents answers 200 there, as for the Go
@@ -427,9 +433,10 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   "no limit"; a zero `time.Duration` cannot be told apart from an unset option
   in Go). `RunOpts.Timeout` and `ConnectOpts.Timeout` keep their rule: zero
   means no limit.
-- Go: `e2b.WithSecure` is deprecated and has no effect. The `secure` field is
-  used neither by Kruise Agents nor by the E2B API; the option is kept so that
-  existing callers keep compiling.
+- Go: `e2b.WithSecure` is deprecated and is a no-op: the create request no
+  longer carries the `secure` field it used to set. Kruise Agents ignores
+  the field; the option is kept so that existing callers keep compiling, and
+  `CreateSandboxOpts.Secure` remains for putting the field on the wire.
 - Go: `Filesystem` `Read`/`ReadText`/`ReadStream`/`Write`/`WriteText` no
   longer send a hardcoded `username=node` when no user is passed. Aligned
   with the official E2B SDKs: the `username` query parameter is sent only
@@ -499,10 +506,11 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   process may still be running in the sandbox` instead of the generic
   `stream error: context canceled`, which was indistinguishable from the
   caller canceling its own context. The Java side already behaved this way.
-- Go: a caller's own context deadline expiring during `Wait` is no longer
-  misattributed to the per-call timeout. It is reported as
-  `stream error: context deadline exceeded`; `timed out after ...` is reserved
-  for the limit that actually fired.
+- Go: a caller's own context deadline or cancellation during `Wait` is no
+  longer misattributed to the per-call timeout, whatever way the stream ended
+  — with the context error or with a clean close. It is reported as
+  `stream error: context deadline exceeded` / `stream error: context canceled`;
+  `timed out after ...` is reserved for the limit that actually fired.
 - Go: `Commands.Start` and `Commands.ConnectToProcess` now run on the
   streaming client (see `Commands.StreamRPC` in Added). Previously both
   used the single-request client, whose overall HTTP timeout cut any long-running
@@ -546,10 +554,9 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   one case where a stream that ended without an end event does not fail
   loudly). A real end event (e.g. exit code 137) wins, and throws
   `CommandExitException` like any non-zero end event, only when it is
-  actually processed before the stream is released. If the stream never
-  yields another frame (envd stall or crash, a dropped connection), the
-  blocked wait stays blocked unless `timeoutMs` bounds it. Only one of N
-  concurrent kill() calls returns true, and a failed kill RPC rolls the
+  actually processed before the stream is released. A wait blocked while
+  the kill RPC is in flight stays blocked until it settles (see below).
+  Only one of N concurrent kill() calls returns true, and a failed kill RPC rolls the
   claim back (an `Error` thrown in the same window rolls back too). The
   rollback restores the completion state so the kill RPC can be retried,
   but it does not reopen the output stream: a concurrent waiter may have
@@ -571,19 +578,38 @@ this file. The format is based on [Keep a Changelog](https://keepachangelog.com/
   from Go: `CommandHandle.Kill()` in the Go SDK does not claim
   completion, so any subsequent `Wait` reads the
   real end event and fails with `CommandExitError` (e.g. code 137).
-  The Java claim mainly changes what a `waitForCompletion()` call made
-  after `kill()` sees — it returns the synthetic -1 immediately from
-  the entry fast path instead of waiting for envd's end event; a wait
-  already blocked when the claim lands returns the synthetic -1 unless
-  the real end event happens to be the next frame it processes before
-  the stream is released.
+  The Java claim mainly changes what `waitForCompletion()` sees once
+  the kill RPC has settled: every wait returns the synthetic -1 at once —
+  one made after the kill (from the entry fast path) as well as one that
+  was already blocked on the stream — without waiting for envd's end
+  event; a real end event still wins when it is processed before the
+  stream is released. A wait blocked before the kill RPC settles stays
+  blocked, and when that RPC fails after the reader already released the
+  stream, the wait fails with "released during a failed kill" instead of
+  returning the synthetic -1. A handle built through the public
+  constructors without a kill action throws `IllegalStateException` from
+  `kill()` before claiming anything: no signal could be sent, so the
+  command is not reported as killed (the Go SDK's `Kill` panics on such a
+  handle).
 - Go/Java: timeout messages now name the source of the timeout
   (per-call option vs client-level fallback), and a caller's own
   context deadline expiring is no longer misattributed to
-  `RunOpts.Timeout` (Go `Start` path). The Go `ConnectToProcess`
+  `RunOpts.Timeout` (Go `Start` path). In Go the same attribution applies
+  before the start event of `Start` and `ConnectToProcess`: a stream envd
+  closes on the caller's deadline
+  (`Connect-Timeout-Ms`) is reported as the caller's deadline there too,
+  not as a failed start event. The Go `ConnectToProcess`
   path now also names `ConnectOpts.Timeout` when the deadline fires
   before the connect start event (the opening RPC or the first
   stream read), closing the last unnamed timeout window.
+- Java: the non-2xx failure of a unary runtime call (`list`, `sendInput`,
+  `sendSignal`, `closeStdin` and the generic `post`) now carries the Connect
+  error body's message when the server sends one (envd names the cause there,
+  e.g. "sandbox is paused"), as `StreamInput` already did and as the Go SDK
+  does through connect-go for its unary calls. The same applies to the
+  opening of a command stream (`runBackground` / `connect`), where the Go
+  SDK differs: connect-go's streaming client reports such an answer as
+  `HTTP status <status>` only, without reading the body.
 - Java: a `RunOptions.timeoutMs` expiry during `waitForCompletion()` now
   fails with `Timed out after Xms (RunOptions.timeoutMs; the process may
   still be running in the sandbox)` instead of a generic

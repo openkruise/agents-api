@@ -79,9 +79,11 @@ public class Sandbox implements AutoCloseable {
      * {@link SnapshotListResult#getNextToken()} of a page as {@code nextToken}
      * to read the next one.
      *
-     * @param nextToken cursor to start the list from, or null for the first page
+     * @param nextToken cursor to start the list from, or null (or blank, like
+     *              the cursor of an exhausted list) for the first page
      * @param limit maximum number of items to return per page (1 to 100 on
-     *              Kruise Agents), or null for the server default of 100
+     *              Kruise Agents), or null (or zero or less) for the server
+     *              default of 100
      */
     public SnapshotListResult listSnapshots(String nextToken, Integer limit) throws ApiException {
         return new SandboxApi(config).listSnapshots(sandboxID, nextToken, limit);

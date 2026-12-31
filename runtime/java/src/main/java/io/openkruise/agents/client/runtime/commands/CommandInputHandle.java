@@ -1,5 +1,7 @@
 package io.openkruise.agents.client.runtime.commands;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 import com.google.protobuf.ByteString;
 import io.openkruise.agents.client.runtime.EnvdMethods;
 import io.openkruise.agents.client.runtime.RuntimeConfig;
@@ -108,12 +110,30 @@ public class CommandInputHandle implements AutoCloseable {
         try {
             response = call.execute();
             if (!response.isSuccessful()) {
+                // A rejection that never reaches the handler — a proxy in
+                // between, a content type the server refuses — is answered
+                // like a unary error: the HTTP status plus, when the sender
+                // follows the Connect protocol, a JSON body
+                // {"code":"...","message":"..."} naming the cause. An
+                // error raised by the handler itself is a 200 whose
+                // end-of-stream trailer carries it (read below).
+                String serverMessage = connectErrorMessage(response);
                 fail(new SandboxException("StreamInput HTTP request failed: "
-                    + response.code() + " " + response.message()));
+                    + response.code() + " " + response.message()
+                    + (serverMessage != null ? ": " + serverMessage : "")));
                 return;
             }
-            // The response carries the runtime's acknowledgement of the
-            // stream: a clean end or an error in the end-of-stream trailer.
+            // Over the Connect protocol the response of a client-streaming
+            // call is enveloped like any other streaming RPC — connect-go
+            // only distinguishes unary from streaming on both sides — so it
+            // is not the plain message a unary call would get: the runtime's
+            // acknowledgement is a message frame followed by an end-of-stream
+            // frame, which carries the handler's error as
+            // {"error":{"code","message"}} when the input was refused. (The
+            // Go side reads these same bytes through connect-go's
+            // CloseAndReceive.) The message is empty today; the response is
+            // drained so the connection stays reusable, and a clean end or
+            // a trailer error is recorded as such.
             ConnectStreamReader<StreamInputResponse> reader =
                 new ConnectStreamReader<>(response.body().byteStream(), StreamInputResponse.parser());
             try {
@@ -144,6 +164,29 @@ public class CommandInputHandle implements AutoCloseable {
             }
             done.countDown();
         }
+    }
+
+    /** The sender's message from the body of a non-2xx answer when that body
+     * is the Connect protocol's unary error JSON, {"code":"...","message":"..."}
+     * (at the top level, unlike the {"error":{...}} of an enveloped trailer)
+     * — or null when the response carries none (another content type,
+     * another shape, an unreadable body); the HTTP status is reported either
+     * way. Shared with Commands for the unary calls' non-2xx answers. */
+    static String connectErrorMessage(Response response) {
+        MediaType contentType = response.body().contentType();
+        if (contentType == null || !"json".equalsIgnoreCase(contentType.subtype())) {
+            return null;
+        }
+        try {
+            JsonElement message = JsonParser.parseString(response.body().string())
+                .getAsJsonObject().get("message");
+            if (message != null && !message.isJsonNull()) {
+                return message.getAsString();
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // Not the expected shape — the status line is the message then.
+        }
+        return null;
     }
 
     /** Records the failure of the stream: the overall timeout when it cut

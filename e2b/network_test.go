@@ -58,11 +58,48 @@ func TestSandboxApiUpdateNetworkOmitsEmptyFields(t *testing.T) {
 		t.Fatalf("UpdateNetwork() error = %v", err)
 	}
 
-	// Only the fields that were set are sent, so that the server can tell a
-	// nil rule map (keep the rules) from an empty one (clear them).
+	// Only the fields that were set are sent.
 	wantBody := map[string]interface{}{"allowOut": []interface{}{"10.0.0.0/8"}}
 	if got := nextManagementRequest(t, requests).Body; !reflect.DeepEqual(got, wantBody) {
 		t.Errorf("request body = %v, want %v", got, wantBody)
+	}
+}
+
+func TestSandboxApiUpdateNetworkReplacesTheWholeConfiguration(t *testing.T) {
+	// The update replaces the egress configuration as a whole: an empty
+	// update sends {} and clears everything on the server. A nil and an empty
+	// Rules map are the same request — `omitempty` drops both — so leaving
+	// the rules out clears them too; the existing ones can only be kept by
+	// sending them again.
+	for _, tc := range []struct {
+		name   string
+		update SandboxNetworkUpdate
+		want   string
+	}{
+		{name: "empty update clears everything", update: SandboxNetworkUpdate{}, want: `{}`},
+		{name: "nil rules are left out", update: SandboxNetworkUpdate{AllowOut: []string{"10.0.0.0/8"}}, want: `{"allowOut":["10.0.0.0/8"]}`},
+		{name: "empty rules are left out like nil ones", update: SandboxNetworkUpdate{
+			AllowOut: []string{"10.0.0.0/8"},
+			Rules:    map[string][]SandboxNetworkRule{},
+		}, want: `{"allowOut":["10.0.0.0/8"]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config, requests := newManagementTestConfig(t, func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(w, http.StatusNoContent, ``)
+			})
+
+			if err := NewSandboxApi(config).UpdateNetwork(context.Background(), "sbx-1", tc.update); err != nil {
+				t.Fatalf("UpdateNetwork() error = %v", err)
+			}
+
+			var want map[string]interface{}
+			if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
+				t.Fatal(err)
+			}
+			if got := nextManagementRequest(t, requests).Body; !reflect.DeepEqual(got, want) {
+				t.Errorf("request body = %v, want %v", got, want)
+			}
+		})
 	}
 }
 

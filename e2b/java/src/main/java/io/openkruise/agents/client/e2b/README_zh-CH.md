@@ -126,7 +126,7 @@ Sandbox sandbox=api.create("code-interpreter");
 | `getSandboxURL()`    | Sandbox envd URL            |
 | `getConfig()`        | 连接配置                        |
 | `getRuntimeClient()` | 底层 `RuntimeClient`          |
-| `createSnapshot(String name)` / `createSnapshot()` | 为当前 sandbox 创建快照（`SnapshotInfo`） |
+| `createSnapshot(String name)` | 为当前 sandbox 创建快照（`SnapshotInfo`）；无参重载只在 `SandboxApi` 上提供 |
 | `listSnapshots()`    | 列出当前 sandbox 的快照（`SnapshotListResult`）  |
 | `listSnapshots(String nextToken, Integer limit)` | 分页列出当前 sandbox 的快照；`nextToken` 为下一页游标，`limit` 为每页条数（最多 100）  |
 | `close()`            | 关闭连接（支持 try-with-resources） |
@@ -139,9 +139,15 @@ Sandbox sandbox=api.create("code-interpreter");
 SnapshotInfo snapshot=api.createSnapshot(sandboxID,"my-snapshot");
     String snapshotID=snapshot.getSnapshotID();
 
-    // 列出 sandbox 的快照。nextToken 为下一页游标，没有下一页时为空串。
-    SnapshotListResult page=api.listSnapshots(sandboxID);
-    SnapshotListResult next=api.listSnapshots(sandboxID,page.getNextToken(),10);
+    // 逐页列出 sandbox 的快照。getNextToken() 为下一页游标，没有下一页时为空串。
+    String nextToken=null;
+    while (true) {
+        SnapshotListResult page=api.listSnapshots(sandboxID,nextToken,10);
+        nextToken=page.getNextToken();
+        if (nextToken.isEmpty()) {
+            break;
+        }
+    }
 
     // 基于快照启动新的 sandbox
     Sandbox restored=api.create(snapshotID);
@@ -150,7 +156,7 @@ SnapshotInfo snapshot=api.createSnapshot(sandboxID,"my-snapshot");
     boolean deleted=api.deleteSnapshot(snapshotID);
 ```
 
-`SnapshotInfo` 提供 `getSnapshotID()` 和 `getNames()`；`SnapshotListResult` 提供 `getSnapshots()`（`List<SnapshotInfo>`）和 `getNextToken()`。在 `Sandbox` 上，`sandbox.createSnapshot(name)`、`sandbox.listSnapshots()` 与 `sandbox.listSnapshots(nextToken, limit)` 始终限定于该 sandbox。管理面每页最多返回 100 条快照，把 `getNextToken()` 作为 `nextToken` 传入即可读取下一页。创建快照只接受名称，不支持官方的 `mode` 选项；但 Kruise Agents 并不使用该名称：快照只以 ID 标识，`getNames()` 返回空列表。
+`SnapshotInfo` 提供 `getSnapshotID()` 和 `getNames()`；`SnapshotListResult` 提供 `getSnapshots()`（`List<SnapshotInfo>`）和 `getNextToken()`。在 `Sandbox` 上，`sandbox.createSnapshot(name)`、`sandbox.listSnapshots()` 与 `sandbox.listSnapshots(nextToken, limit)` 始终限定于该 sandbox。管理面每页最多返回 100 条快照，把 `getNextToken()` 作为 `nextToken` 传入即可读取下一页。空白 `nextToken` 与小于等于 0 的 `limit` 像 `null` 一样不会上送（即第一页与服务端默认页大小）。创建快照只接受名称，不支持官方的 `mode` 选项；但 Kruise Agents 并不使用该名称：快照只以 ID 标识，`getNames()` 返回空列表。
 
 - 创建快照只接受名称，不支持官方的 `mode` 选项。
 - 不支持官方 `list_snapshots` 的 `name` 过滤：Kruise Agents 不按名称过滤快照。
@@ -258,7 +264,7 @@ ConnectOptions opts = new ConnectOptions()
 | `getPid()`            | 返回进程 PID                  |
 | `isCompleted()`       | 是否已完成                     |
 | `waitForCompletion()` | 阻塞等待结束，返回 `CommandResult`；退出码非零时抛出 `CommandExitException`（携带完整结果），流被截断时抛出 `SandboxException` |
-| `kill()`              | 终止进程；当 envd 报告进程已不存在时抛出 `IllegalStateException`（未发出信号，完成 claim 会回滚） |
+| `kill()`              | 终止进程；当 envd 报告进程已不存在时抛出 `IllegalStateException`（未发出信号，完成 claim 会回滚），当句柄创建时未带 kill action 时同样抛出（不会 claim 任何状态） |
 | `disconnect()`        | 停止读取输出、不终止进程；阻塞中的 `waitForCompletion()` 会以异常失败 |
 | `close()`             | 关闭流和底层资源                  |
 
@@ -316,7 +322,7 @@ CommandResult res=h2.waitForCompletion();
 - `disconnect()`、超时或连接中断都只切断输出流——进程继续在沙箱内运行；终止永远是显式操作（`CommandHandle.kill()` / `Commands.kill(pid)`）。
 - `waitForCompletion()` 返回时即释放输出流——正常完成与出错都会收口；`disconnect()` 只用于在命令结束前停止读取。
 - 非零退出码使 `run()` / `waitForCompletion()` 抛出 `CommandExitException`，携带退出码、stdout/stderr 与 end 事件的错误信息。
-- `kill()` 成功后再调用 `waitForCompletion()` 走快速路径，返回合成退出码 -1（envd 本身对 SIGKILL 也上报 -1）。
+- `kill()` 成功后再调用 `waitForCompletion()` 走快速路径，返回合成退出码 -1（envd 本身对 SIGKILL 也上报 -1）。`kill()` 不会关闭输出流：若 envd 在此之后保持静默，句柄的读线程会一直持有该流（及其连接）直到句柄被关闭——关闭句柄（例如使用 try-with-resources）即可释放。
 - 流式 stdout/stderr 只投递给启动命令的那条连接；重连拿不到历史输出。应把命令输出重定向到文件，重连后用 `sandbox.files.readText` 读回。
 - 要从新客户端进程重连，sandboxID 与 pid 必须持久化在进程之外（文件/DB）；否则命令无法再次附着。
 
@@ -817,7 +823,7 @@ RuntimeConfig config=new RuntimeConfig.Builder()
 
 | 官方 SDK                                                    | 在 Kruise Agents 上                                                                                                    |
 |-----------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|
-| `secure`（`NewSandbox.secure`）                                   | 被忽略：Kruise Agents 与 E2B API 均不使用该字段                                               |
+| `secure`（`NewSandbox.secure`）                                   | 被忽略：Kruise Agents 忽略该字段                                               |
 | `mcp`（`NewSandbox.mcp`）                                        | 不生效                                                                                                            |
 | `network.allowPublicTraffic`（`SandboxNetworkConfig`）            | 不生效                                                                                                            |
 | `network.maskRequestHost`（`SandboxNetworkConfig`）              | 一旦设置即返回 400                                                                               |

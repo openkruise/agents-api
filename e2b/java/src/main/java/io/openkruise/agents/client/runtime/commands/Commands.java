@@ -101,7 +101,7 @@ public class Commands {
 
         try (Response response = httpClient.newCall(request).execute()) {
             if (!response.isSuccessful()) {
-                throw new IOException("List HTTP request failed: " + response.code() + " " + response.message());
+                throw new IOException(httpFailureMessage("List", response));
             }
 
             Reader reader = response.body().charStream();
@@ -367,7 +367,7 @@ public class Commands {
         }
         if (!response.isSuccessful()) {
             watchdog.disarm();
-            String msg = label + " HTTP request failed: " + response.code() + " " + response.message();
+            String msg = httpFailureMessage(label, response);
             response.close();
             throw new SandboxException(msg);
         }
@@ -445,7 +445,7 @@ public class Commands {
         }
         if (!response.isSuccessful()) {
             watchdog.disarm();
-            String msg = label + " HTTP request failed: " + response.code() + " " + response.message();
+            String msg = httpFailureMessage(label, response);
             response.close();
             throw new SandboxException(msg);
         }
@@ -548,7 +548,7 @@ public class Commands {
 
             try (Response response = httpClient.newCall(request).execute()) {
                 if (!response.isSuccessful()) {
-                    throw new IOException("SendInput HTTP request failed: " + response.code() + " " + response.message());
+                    throw new IOException(httpFailureMessage("SendInput", response));
                 }
             }
         } catch (Exception e) {
@@ -589,7 +589,7 @@ public class Commands {
                     return false;
                 }
                 if (!response.isSuccessful()) {
-                    throw new IOException("SendSignal HTTP request failed: " + response.code() + " " + response.message());
+                    throw new IOException(httpFailureMessage("SendSignal", response));
                 }
                 return response.isSuccessful();
             }
@@ -609,7 +609,7 @@ public class Commands {
 
             try (Response response = httpClient.newCall(request).execute()) {
                 if (!response.isSuccessful()) {
-                    throw new IOException("CloseStdin HTTP request failed: " + response.code() + " " + response.message());
+                    throw new IOException(httpFailureMessage("CloseStdin", response));
                 }
             }
         } catch (Exception e) {
@@ -686,6 +686,15 @@ public class Commands {
         return reqBuilder.build();
     }
 
+    /** The failure message of a non-2xx response: the status line plus,
+     * when the sender follows the Connect protocol, the message of its JSON
+     * error body (envd names the cause there, e.g. "sandbox is paused"). */
+    static String httpFailureMessage(String label, Response response) {
+        String serverMessage = CommandInputHandle.connectErrorMessage(response);
+        return label + " HTTP request failed: " + response.code() + " " + response.message()
+            + (serverMessage != null ? ": " + serverMessage : "");
+    }
+
     /** Issues a unary call as HTTP/JSON and wraps a failure in a
      * RuntimeException, like the other unary methods of this class. */
     void post(MessageOrBuilder message, String methodName, String action) {
@@ -693,8 +702,7 @@ public class Commands {
             Request request = config.buildHttpRequest(EnvdMethods.PROCESS_SERVICE, methodName, message, sandboxID);
             try (Response response = httpClient.newCall(request).execute()) {
                 if (!response.isSuccessful()) {
-                    throw new IOException(methodName + " HTTP request failed: "
-                        + response.code() + " " + response.message());
+                    throw new IOException(httpFailureMessage(methodName, response));
                 }
             }
         } catch (Exception e) {

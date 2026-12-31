@@ -176,7 +176,7 @@ Returned by `Start` / `ConnectToProcess` for interaction or waiting:
 |----------------------------------------------------|--------------------------------------------------------------|
 | `Pid() uint32`                                     | Returns the process PID                                      |
 | `Wait() (*CommandResult, error)`                    | Block until the stream ends; non-zero exit includes `*CommandExitError`. May be called more than once |
-| `IsCompleted() bool`                                | Whether the end event was received; never blocks             |
+| `IsCompleted() bool`                                | Whether the end event has been received and the stream has closed since; never blocks |
 | `Disconnect()`                                     | Disconnect subscription but **do not kill** process          |
 | `Kill() bool`                                      | Kill the process (SIGKILL)                                   |
 

@@ -449,8 +449,11 @@ type SandboxNetworkUpdate struct {
 	// DenyOut lists the destinations egress traffic may not reach. Each entry is
 	// a CIDR block or an IP address.
 	DenyOut []string `json:"denyOut,omitempty"`
-	// Rules holds the per-domain transformations of egress requests. A nil map
-	// keeps the existing rules, an empty one clears them.
+	// Rules holds the per-domain transformations of egress requests. Like
+	// every field of the update it replaces the server's rules as a whole:
+	// a nil map and an empty one are the same request (`omitempty` drops
+	// both), so leaving it out clears the rules; there is no way to keep the
+	// existing ones except by sending them again.
 	Rules map[string][]SandboxNetworkRule `json:"rules,omitempty"`
 	// AllowInternetAccess is applied only to sandboxes created with the
 	// network-policy annotation; Kruise Agents ignores it on sandboxes managed
@@ -496,10 +499,14 @@ func (s *SandboxApi) UpdateNetwork(ctx context.Context, sandboxID string, networ
 
 // CreateSandboxOpts contains options for creating a sandbox.
 type CreateSandboxOpts struct {
-	Template            string
-	Timeout             int32
-	AutoPause           *bool
-	AutoResume          *api.SandboxAutoResumeConfig
+	Template   string
+	Timeout    int32
+	AutoPause  *bool
+	AutoResume *api.SandboxAutoResumeConfig
+	// Secure is sent as the `secure` field of the create request when true.
+	// Kruise Agents ignores it; the field is kept for parity with the
+	// official SDK's NewSandbox.secure. The deprecated WithSecure option no
+	// longer sets it.
 	Secure              bool
 	AllowInternetAccess *bool
 	Network             *api.SandboxNetworkConfig

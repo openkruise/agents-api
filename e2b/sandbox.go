@@ -20,7 +20,6 @@ type sandboxOptions struct {
 	timeout             int32
 	autoPause           *bool
 	autoResume          *api.SandboxAutoResumeConfig
-	secure              bool
 	allowInternetAccess *bool
 	network             *api.SandboxNetworkConfig
 	metadata            map[string]string
@@ -57,14 +56,14 @@ func WithAutoPause(autoPause bool) SandboxOption {
 	}
 }
 
-// WithSecure enables secure mode for the sandbox.
+// WithSecure is kept only so that existing callers keep compiling.
 //
-// Deprecated: the secure field is not used by Kruise Agents nor by the E2B API,
-// so this option has no effect. It is kept only so that existing callers keep compiling.
-func WithSecure(secure bool) SandboxOption {
-	return func(o *sandboxOptions) {
-		o.secure = secure
-	}
+// Deprecated: Kruise Agents ignores the secure field. The option no longer
+// sets it: the create request carries no `secure` field whatever value is
+// given here. CreateSandboxOpts.Secure remains for a deployment that needs
+// the field on the wire.
+func WithSecure(bool) SandboxOption {
+	return func(*sandboxOptions) {}
 }
 
 // WithAutoResume sets the auto-resume configuration for the sandbox.
@@ -134,7 +133,6 @@ func Create(ctx context.Context, template string, opts ...SandboxOption) (*Sandb
 		Timeout:             options.timeout,
 		AutoPause:           options.autoPause,
 		AutoResume:          options.autoResume,
-		Secure:              options.secure,
 		AllowInternetAccess: options.allowInternetAccess,
 		Network:             options.network,
 		Metadata:            options.metadata,

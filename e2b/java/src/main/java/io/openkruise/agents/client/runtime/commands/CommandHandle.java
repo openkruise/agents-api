@@ -52,18 +52,21 @@ public class CommandHandle implements AutoCloseable {
      * synthetic exit code -1 — not the misleading "no end event" failure.
      * Cleared by the failed-kill rollback. */
     private volatile boolean killed;
-    /** Set once the kill RPC settled successfully (or there is no
-     * killAction at all), making the claim permanent — no rollback path
+    /** Set once the kill RPC settled successfully, making the claim
+     * permanent — no rollback path
      * can run afterwards. Read by the entry fast path of
      * waitForCompletion() to decide whether closing the output stream is
      * safe: before the RPC settles, a failure would roll the claim back
      * and the stream must stay readable for a retry. */
     private volatile boolean killConfirmed;
-    /** Set by the read thread when it left the stream on the completion claim
-     * of kill(). Once set the stream is released and can never deliver an
-     * end event, so a rollback of that claim (the kill RPC failing after the
-     * read thread observed it) must record a failure instead of leaving a
-     * handle that is neither completed nor readable. */
+    /** Set (under stateLock) when the read thread leaves the stream on the
+     * completion claim of kill() — at loop-break time, or in finish() when
+     * the stream ended while the claim was active — so the set is already
+     * visible to a kill RPC rollback that runs right after. Once set the
+     * stream is released and can never deliver an end event, so a rollback
+     * of that claim (the kill RPC failing after the read thread observed
+     * it) must record a failure instead of leaving a handle that is neither
+     * completed nor readable. */
     private volatile boolean exitedOnKillClaim;
     /** The server-side error message delivered in the end event, when one
      * was present (envd reports e.g. spawn failures there); empty when the
@@ -218,9 +221,9 @@ public class CommandHandle implements AutoCloseable {
      * {@link #disconnect()}, interrupted by an IO failure, or closed by the
      * server — a {@link SandboxException} is thrown instead of silently
      * returning a partial result. A local {@link #kill()} is the one
-     * exception: when its completion claim ends the stream without an end
-     * event having been processed, the wait returns the synthetic exit code
-     * -1 (see kill()).
+     * exception: once its RPC has settled, every wait returns the synthetic
+     * exit code -1 at once — one made after the kill as well as one that was
+     * already blocked — without waiting for envd's end event (see kill()).
      * If the command finishes with a non-zero
      * exit code, a {@link CommandExitException} carrying the full result
      * (stdout, stderr, exit code) is thrown — the official E2B SDK
@@ -265,6 +268,17 @@ public class CommandHandle implements AutoCloseable {
         return outcome();
     }
 
+    /** Whether the read thread released the stream on a kill claim whose RPC
+     * has not settled yet. No waiter may be released in that state: a
+     * failing RPC rolls the claim back and the wait must report that
+     * failure, not the synthetic result of a kill that never reached the
+     * sandbox. kill() releases the waiters itself once the RPC settles. */
+    private boolean releasedOnPendingKillClaim() {
+        synchronized (stateLock) {
+            return exitedOnKillClaim && !killConfirmed;
+        }
+    }
+
     /** The outcome of a finished stream: its recorded failure, or the result
      * — which throws when a real end event reported a non-zero exit code
      * (official E2B contract: Python CommandExitException, JS CommandExitError,
@@ -299,24 +313,29 @@ public class CommandHandle implements AutoCloseable {
      * releases the stream. It is the only reader of the stream: closing the
      * stream here keeps close() from racing the read. */
     private void readLoop() {
-        // Whether a kill claim ended the stream, snapshotted under
-        // stateLock when the read loop left it. A failed kill RPC rolls the
-        // claim (and killed) back afterwards, but a stream the claim already
+        // Whether a kill claim ended the stream, decided under stateLock
+        // when the read loop left it. A failed kill RPC rolls the claim
+        // (and killed) back afterwards, but a stream the claim already
         // ended must not be retroactively turned into a stream failure —
-        // the snapshot freezes the claim's intent at the moment the loop
-        // broke.
+        // nor may the rollback miss that the stream was released: the
+        // decision is written to exitedOnKillClaim right here, before the
+        // finally block's close(), so a rollback running during that close
+        // already sees it.
         boolean unblockedByKill = false;
         try {
             while (streamReader != null && streamReader.hasNext()) {
                 processResponse(streamReader.next());
 
-                // Atomic check-and-snapshot: checked outside the lock, a
+                // Atomic check-and-decide: checked outside the lock, a
                 // concurrent rollback could clear completed between the
                 // check and the read of killed, leaving the loop broken
-                // with the claim already erased.
+                // with the claim already erased. A real end event
+                // processed after the claim keeps its result: that is a
+                // completed command, not a stream released on the claim.
                 synchronized (stateLock) {
                     if (completed.get()) {
-                        unblockedByKill = killed;
+                        unblockedByKill = killed && !sawEndEvent;
+                        exitedOnKillClaim = unblockedByKill;
                         break;
                     }
                 }
@@ -324,8 +343,22 @@ public class CommandHandle implements AutoCloseable {
         } catch (Exception e) {
             // Either the stream failed inside next() (hasNext() stashes IO
             // errors and returns false, but leaves others to next()) or an
-            // output callback threw. Both end the stream for this handle.
-            failure = new SandboxException("Error while reading the command output", e);
+            // output callback threw. Both end the stream for this handle —
+            // unless the handle released it itself: a reader that re-enters
+            // the stream after a concurrent close (the fast path of
+            // waitForCompletion, disconnect) can hit okio's "closed"
+            // IllegalStateException, which is not an IOException hasNext()
+            // would catch. A completed command, a confirmed kill or a
+            // disconnect already has its outcome, and recording a failure
+            // there would retroactively turn a delivered result into a
+            // sticky exception.
+            boolean releasedOnPurpose;
+            synchronized (stateLock) {
+                releasedOnPurpose = sawEndEvent || killConfirmed || disconnected.get();
+            }
+            if (!releasedOnPurpose) {
+                failure = new SandboxException("Error while reading the command output", e);
+            }
         } finally {
             // close() is CAS-guarded, so a double close with a concurrent
             // fast-path release is safe.
@@ -335,13 +368,17 @@ public class CommandHandle implements AutoCloseable {
     }
 
     /** Records how the stream ended and releases the waiters. It runs on the
-     * read thread, before done is counted down; nothing writes the state
-     * after it returns. The command is finished only when its end event
-     * arrived and the stream closed cleanly. Otherwise waitForCompletion()
-     * reports a failure: a disconnect first — tearing the stream down is
-     * what disconnect() asks for —, then the per-call timeout when it was
-     * what cut the stream, then the stream error itself. A stream closed
-     * without an end event and without an error is reported as such. */
+     * read thread, before done is counted down, and the read thread writes
+     * no state after it returns (kill() still records its RPC's outcome).
+     * The command is finished only when its end event arrived. Otherwise
+     * waitForCompletion() reports a failure: a disconnect
+     * first — tearing the stream down is what disconnect() asks for —, then
+     * the per-call timeout when it was what cut the stream, then the stream
+     * error itself. A stream closed without an end event and without an
+     * error is reported as such. A stream released on a kill claim is the
+     * kill's outcome, not a failure; when the kill RPC has not settled yet
+     * the waiters are left to kill(), which releases them with the RPC's
+     * outcome. */
     private void finish(boolean unblockedByKill) {
         try {
             if (failure != null || sawEndEvent) {
@@ -354,9 +391,11 @@ public class CommandHandle implements AutoCloseable {
                 // waiting thread — before another frame arrived). A claim
                 // still active at this observation point also ended the
                 // stream; read both flags under the lock so a concurrent
-                // rollback cannot split them.
+                // rollback cannot split them, and record the release there
+                // as well so a rollback that follows sees it.
                 synchronized (stateLock) {
                     unblockedByKill = killed && completed.get();
+                    exitedOnKillClaim = unblockedByKill;
                 }
             }
             if (unblockedByKill) {
@@ -364,7 +403,6 @@ public class CommandHandle implements AutoCloseable {
                 // this outcome — so no failure is recorded and the wait
                 // returns the synthetic result (exit code -1), matching the
                 // entry fast path.
-                exitedOnKillClaim = true;
                 return;
             }
             if (disconnected.get()) {
@@ -399,7 +437,9 @@ public class CommandHandle implements AutoCloseable {
             }
             failure = new SandboxException("Command ended without an end event");
         } finally {
-            done.countDown();
+            if (!releasedOnPendingKillClaim()) {
+                done.countDown();
+            }
         }
     }
 
@@ -520,15 +560,26 @@ public class CommandHandle implements AutoCloseable {
      * throws a {@link CommandExitException}). If the stream never yields
      * another frame after a successful kill — envd stall or crash, or a
      * dropped connection that has not timed out — the read thread stays
-     * parked on it, which does not block waitForCompletion(): a wait made
-     * after the kill RPC settled returns immediately with the synthetic
-     * exit code -1, without waiting for envd's end event. That early return
-     * bypasses the non-zero-exit check, so only a real end event (not the
-     * synthetic kill code) triggers the exception; it also releases the
-     * output stream once the kill RPC has settled (a permanent claim can no
-     * longer be rolled back; before that a wait keeps the stream open, so a
-     * kill that fails with no concurrent waiter reading keeps the handle
-     * readable for a retry).
+     * parked on it, which does not block waitForCompletion(): once the kill
+     * RPC settled, every wait returns immediately with the synthetic exit
+     * code -1 — a wait made after the kill as well as one that was already
+     * blocked before it — without waiting for envd's end event. That early
+     * return bypasses the non-zero-exit check, so only a real end event (not
+     * the synthetic kill code) triggers the exception. A wait that finds the
+     * kill already settled releases the output stream on its way out; a wait
+     * that was blocked before the kill is released by kill() itself and
+     * leaves the stream to the read thread, which stays on it until a frame
+     * arrives or the handle is closed — close the handle to release a stream
+     * that stays silent. One case reports a failure instead of the synthetic
+     * -1: when the read thread hits a stream error while the kill RPC is still
+     * in flight, the claim is not yet confirmed at that point, so the error is
+     * recorded as the handle's failure; a kill() that then succeeds still
+     * returns true, but waitForCompletion() throws the recorded stream error
+     * rather than answering with the synthetic code. A permanent claim can no
+     * longer be rolled back:
+     * before the RPC settles a wait keeps the stream open and stays blocked,
+     * so a kill that fails leaves the handle readable for a retry and never
+     * answers a wait with the result of a kill that was not sent).
      * <p>
      * Concurrency: safe to call from any thread, including while a wait is
      * blocked. The completion claim, the killed flag and the synthetic -1
@@ -538,18 +589,19 @@ public class CommandHandle implements AutoCloseable {
      * code is kept, never overwritten by the synthetic -1; if the kill
      * claims first, a real end event still processed before the stream is
      * released overwrites the synthetic code ("real data wins"). When the
-     * claim wins and the read thread's next frame is not the end event, a
-     * stateLock-consistent snapshot of the killed flag — taken when the read
-     * thread leaves the read loop — tells it that this was a local kill, not
-     * a stream failure: the wait returns the synthetic -1 instead of
-     * throwing the misleading "no end event" error. The kill RPC runs
-     * outside the lock; if it throws — a transport failure, or the process
-     * being gone so no signal was sent (HTTP 404, surfaced like the Go
-     * handleKill's real boolean) — the claim is rolled back (unless a real
-     * end event completed it meanwhile — its data wins). The rollback
-     * restores the completion state so the kill RPC can be retried, but it
-     * does not reopen the output stream: the read thread may have observed
-     * the claim and released the stream while the RPC was in flight. After
+     * claim wins and the read thread's next frame is not the end event, the
+     * killed flag — read under the state lock when the read thread leaves
+     * the read loop — tells it that this was a local kill, not a stream
+     * failure: the wait returns the synthetic -1 instead of throwing the
+     * misleading "no end event" error. The kill RPC runs outside the lock;
+     * if it throws — a transport failure, or the process being gone so no
+     * signal was sent (HTTP 404, surfaced like the Go handleKill's real
+     * boolean) — the claim is rolled back (unless a real end event completed
+     * it meanwhile — its data wins). The rollback restores the completion
+     * state so the kill RPC can be retried, but it does not reopen the
+     * output stream: the read thread may have observed the claim and
+     * released the stream while the RPC was in flight — it records that
+     * release under the state lock, so the rollback cannot miss it. After
      * such a rollback (the stream already released) a recorded failure is
      * what waitForCompletion() reports, so the kill never looks successful
      * when no signal was sent; retrying kill() remains possible and
@@ -563,11 +615,17 @@ public class CommandHandle implements AutoCloseable {
      *         (HTTP 404): no signal was sent and the completion claim is
      *         rolled back so kill() can be retried. When the output stream
      *         was released meanwhile, waitForCompletion() reports a failure
-     *         instead of a result. Callers that release the handle manually
+     *         instead of a result. Also thrown, before anything is claimed,
+     *         when the handle was created through a public constructor
+     *         without a kill action: no signal can be sent, so the command is
+     *         not reported as killed. Callers that release the handle manually
      *         should prefer try-with-resources (or a finally block) so the
      *         stream is still closed when this throws.
      */
     public boolean kill() {
+        if (killAction == null) {
+            throw new IllegalStateException("kill() is not available: the handle was created without a kill action");
+        }
         synchronized (stateLock) {
             if (completed.get()) {
                 return false;
@@ -586,36 +644,39 @@ public class CommandHandle implements AutoCloseable {
                 exitCode.set(-1);
             }
         }
-        if (killAction != null) {
-            try {
-                killAction.run();
-            } catch (RuntimeException | Error e) {
-                // Roll the claim back so a failed kill can be retried. When
-                // a real end event completed the handle meanwhile, its data
-                // wins and the claim stays. (exitCode keeps the synthetic -1
-                // on this path — identical to its initial value, so nothing
-                // observable changes.) Errors roll back too: an Error
-                // escaping the kill action must not strand the claim with no
-                // kill delivered.
-                boolean streamReleased;
-                synchronized (stateLock) {
-                    if (!sawEndEvent) {
-                        completed.set(false);
-                        killed = false;
-                    }
-                    streamReleased = exitedOnKillClaim;
+        try {
+            killAction.run();
+        } catch (RuntimeException | Error e) {
+            // Roll the claim back so a failed kill can be retried. When
+            // a real end event completed the handle meanwhile, its data
+            // wins and the claim stays. (exitCode keeps the synthetic -1
+            // on this path — identical to its initial value, so nothing
+            // observable changes.) Errors roll back too: an Error
+            // escaping the kill action must not strand the claim with no
+            // kill delivered.
+            boolean streamReleased;
+            synchronized (stateLock) {
+                if (!sawEndEvent) {
+                    completed.set(false);
+                    killed = false;
                 }
-                // The read thread released the stream on the claim: no end
-                // event can arrive anymore, so a retried wait must not hang
-                // on done nor answer with the synthetic result of a kill
-                // that never reached the sandbox.
-                if (streamReleased && failure == null) {
-                    failure = new SandboxException(
-                        "Command output stream was released during a failed kill;"
-                            + " the process may still be running in the sandbox", e);
-                }
-                throw e;
+                streamReleased = exitedOnKillClaim;
             }
+            // The read thread released the stream on the claim: no end
+            // event can arrive anymore, so a retried wait must not hang
+            // on done nor answer with the synthetic result of a kill
+            // that never reached the sandbox. The read thread leaves
+            // the waiters to this path when it released the stream on
+            // a claim whose RPC was still in flight.
+            if (streamReleased && failure == null) {
+                failure = new SandboxException(
+                    "Command output stream was released during a failed kill;"
+                        + " the process may still be running in the sandbox", e);
+            }
+            if (streamReleased) {
+                done.countDown();
+            }
+            throw e;
         }
         // The claim is permanent now — nothing can roll it back anymore,
         // so the entry fast path of waitForCompletion() may close the
@@ -625,6 +686,13 @@ public class CommandHandle implements AutoCloseable {
         synchronized (stateLock) {
             killConfirmed = true;
         }
+        // Release the waiters that were blocked before the kill: a stream
+        // that stays silent after it never releases them from the read
+        // thread, and once the RPC settled the synthetic result is the
+        // outcome whatever the stream does afterwards (the read thread
+        // records no failure past a confirmed kill). Counting down again
+        // when the read thread already did is harmless.
+        done.countDown();
         return true;
     }
 

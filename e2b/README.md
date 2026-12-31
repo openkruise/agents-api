@@ -174,7 +174,7 @@ e2b.WithConfig(e2b.WithAPIKey("xxx"), e2b.WithDomain("example.com")),
 | `WithNetwork(*api.SandboxNetworkConfig)` | Network configuration (`allowPublicTraffic`, `allowOut`, `denyOut`, `maskRequestHost`) |
 | `WithMcp(map)`               | MCP configuration. Has no effect on Kruise Agents |
 | `WithVolumeMounts([]api.SandboxVolumeMount)` | Mount volumes into the sandbox, see [Volumes](#volumes-volumeapi--volume) |
-| `WithSecure(bool)`           | **Deprecated, no effect**: the field is used neither by Kruise Agents nor by the E2B API. Kept so that existing callers keep compiling |
+| `WithSecure(bool)`           | **Deprecated, no-op**: Kruise Agents ignores the field, and the option no longer sets it. Kept so that existing callers keep compiling; `CreateSandboxOpts.Secure` puts the field on the wire |
 
 ### Sandbox Instance Methods
 
@@ -339,8 +339,8 @@ err = api.UpdateNetwork(ctx, sandboxID, e2b.SandboxNetworkUpdate{
 })
 ```
 
-The configuration is replaced as a whole: the fields that are left out are cleared on the server. A nil `Rules` map
-keeps the existing rules, an empty one clears them. Kruise Agents answers 409 while the sandbox is still being
+The configuration is replaced as a whole: every field that is left out is cleared on the server, `Rules` included — a nil and an empty map are
+the same request, so the existing rules can only be kept by sending them again. Kruise Agents answers 409 while the sandbox is still being
 created, 404 when it does not exist or is not in a state that allows the update, and 400 for an invalid configuration.
 
 ### Template API (TemplateApi)
@@ -557,7 +557,7 @@ Returned by `Start` / `ConnectToProcess` for interaction or waiting:
 |----------------------------------------------------|--------------------------------------------------------------|
 | `Pid() uint32`                                     | Returns the process PID                                      |
 | `Wait() (*CommandResult, error)`                   | Block until the stream ends; non-zero exit includes `*CommandExitError`. May be called more than once |
-| `IsCompleted() bool`                                | Whether the end event was received; never blocks             |
+| `IsCompleted() bool`                                | Whether the end event has been received and the stream has closed since; never blocks |
 | `Disconnect()`                                     | Disconnect subscription but **do not kill** process          |
 | `Kill() bool`                                      | Kill the process (SIGKILL)                                   |
 
@@ -796,7 +796,7 @@ What Kruise Agents does not support behaves as follows there (against the E2B cl
 
 | Official SDK                                                    | On Kruise Agents                                                                                                    |
 |-----------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------|
-| `secure` (`WithSecure`, deprecated)                              | Ignored: the field is used neither by Kruise Agents nor by the E2B API                                               |
+| `secure` (`WithSecure`, deprecated)                              | Ignored: Kruise Agents ignores the field; `WithSecure` no longer sends it                        |
 | `mcp` (`WithMcp`)                                               | No effect                                                                                                            |
 | `network.allowPublicTraffic` (`WithNetwork`)                    | No effect                                                                                                            |
 | `network.maskRequestHost` (`WithNetwork`)                       | Rejected with 400 as soon as it is set                                                                               |
