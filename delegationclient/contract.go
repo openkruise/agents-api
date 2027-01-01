@@ -1,0 +1,70 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package delegationclient
+
+import (
+	"fmt"
+	"log/slog"
+	"time"
+)
+
+const (
+	exchangePrincipalTokenPath = "/oauth2/exchange-principal-token"
+	getResourceOAuth2TokenPath = "/oauth2/get-resource-oauth2-token"
+	agentTokenFile             = "/var/opt/sandbox/agent-token"
+)
+
+// Sensitive is serialized on the wire but never formatted as its value.
+type Sensitive string
+
+func (Sensitive) String() string             { return "[REDACTED]" }
+func (Sensitive) GoString() string           { return "[REDACTED]" }
+func (Sensitive) Format(w fmt.State, _ rune) { _, _ = fmt.Fprint(w, "[REDACTED]") }
+func (Sensitive) LogValue() slog.Value       { return slog.StringValue("[REDACTED]") }
+
+type exchangePrincipalTokenRequest struct {
+	IDToken Sensitive `json:"userToken"`
+}
+
+type exchangePrincipalTokenResponse struct {
+	PrincipalToken Sensitive `json:"accessToken"`
+	ExpiresAt      time.Time `json:"accessTokenExpiration"`
+	RequestID      string    `json:"requestId"`
+}
+
+type getResourceOAuth2TokenRequest struct {
+	CredentialProviderName string   `json:"credential_provider_name"`
+	RequestedScopes        []string `json:"requested_scopes,omitempty"`
+}
+
+type getResourceOAuth2TokenResponse struct {
+	Ready                 *oauth2TokenReady            `json:"ready,omitempty"`
+	AuthorizationRequired *oauth2AuthorizationRequired `json:"authorization_required,omitempty"`
+	RequestID             string                       `json:"request_id"`
+}
+
+type oauth2TokenReady struct {
+	AccessToken   Sensitive  `json:"access_token"`
+	TokenType     string     `json:"token_type"`
+	ExpiresAt     *time.Time `json:"expires_at"`
+	GrantedScopes []string   `json:"granted_scopes"`
+}
+
+type oauth2AuthorizationRequired struct {
+	AuthorizationURL Sensitive `json:"authorization_url"`
+	ExpiresAt        time.Time `json:"expires_at"`
+}
